@@ -55,7 +55,7 @@ def make_fig1() -> None:
     ext = load_json("results_bcb_hard_colab.json")
     dev = load_json("bench_hard_domain_0cu.json")
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.4, 4.4), gridspec_kw={"width_ratios": [1.15, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.5), gridspec_kw={"width_ratios": [1.1, 1.05]})
 
     # Panel (a): External BigCodeBench-Hard v0.1.4 (N=20 paired, Colab L4)
     c_keys = ["raw_ablit", "harness_v2", "raw_wsp_mlp"]
@@ -126,25 +126,26 @@ def make_fig1() -> None:
     v1_v = [dev["harness_v1"]["tracks"][k]["pct"] for k in t_keys] + [dev["harness_v1"]["pct"]]
     v2_v = [dev["harness_v2"]["tracks"][k]["pct"] for k in t_keys] + [dev["harness_v2"]["pct"]]
 
-    x2 = np.arange(len(tracks))
-    w = 0.25
-    b1 = ax2.bar(x2 - w, raw_v, width=w, label="Raw", color=SLATE)
+    x2 = np.arange(len(tracks)) * 1.15
+    w = 0.28
+    b1 = ax2.bar(x2 - w - 0.02, raw_v, width=w, label="Raw", color=SLATE)
     b2 = ax2.bar(x2, v1_v, width=w, label="Harness v1", color=BLUE)
-    b3 = ax2.bar(x2 + w, v2_v, width=w, label="Harness v2*", color=GREEN)
+    b3 = ax2.bar(x2 + w + 0.02, v2_v, width=w, label="Harness v2*", color=GREEN)
 
     for bars in (b1, b2, b3):
         for bar in bars:
             h = bar.get_height()
             ax2.text(
                 bar.get_x() + bar.get_width() / 2, h + 1.8,
-                f"{h:.0f}%", ha="center", va="bottom", fontsize=6.8, fontweight="bold", color=DARK
+                f"{h:.0f}%", ha="center", va="bottom", fontsize=6.6, fontweight="bold", color=DARK
             )
 
-    ax2.set_ylim(0, 130)
+    ax2.set_ylim(0, 132)
     ax2.set_xticks(x2)
     ax2.set_xticklabels(tracks)
     ax2.set_ylabel("Check Pass Rate (%)")
     ax2.set_title("(b) In-Sample Dev Suite (10 tasks / 30 checks, Local)")
+    ax2.set_xlabel("*v2 bundles Track-A prompt, T=0.6, 12 steps, 3072 tokens", fontsize=7.5, color="#475569")
     ax2.grid(axis="y", linestyle="--", alpha=0.8)
     ax2.set_axisbelow(True)
     ax2.spines["top"].set_visible(False)
@@ -159,6 +160,7 @@ def make_fig1() -> None:
 def make_fig2() -> None:
     """WSP static weight-space profile loaded directly from wsp_profile_abliteration.json."""
     prof = load_json("wsp_profile_abliteration.json")
+    ver = load_json("wsp_verify_abliteration.json")
     by_layer: dict[int, dict[str, float]] = {}
     for row in prof["layers"]:
         l = int(row["layer"])
@@ -202,12 +204,14 @@ def make_fig2() -> None:
     )
 
     var1 = prof["subspace_top5_var"][0]
+    min_cos = ver["min_cross_layer_abs_cos"]
+    rt_err = ver["roundtrip_max_abs_err"]
     ax.text(
         0.015, 0.06,
         f"Static SVD across all {prof['n_targets']} target matrices:\n"
         f"• Top-1 singular variance = {var1:.6f} (rank-1 adapter)\n"
-        "• Cross-layer cosine |cos| = 1.000000 (wsp_studio verify)\n"
-        "• Tensor round-trip max_abs_err = 0.0",
+        f"• Cross-layer cosine |cos| = {min_cos:.6f} (wsp_studio verify)\n"
+        f"• Tensor round-trip max_abs_err = {rt_err:.1f}",
         transform=ax.transAxes, fontsize=8.0, color=DARK,
         bbox=dict(boxstyle="round,pad=0.45", facecolor=LIGHT_BG, edgecolor="#cbd5e1")
     )

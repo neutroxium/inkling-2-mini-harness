@@ -5,7 +5,8 @@ Single-shot Colab L4 script (ONE `colab exec` call — avoids colab-cli 0.8.0 se
 3. Compiles WSP pristine-attention adapter (`wsp_pristine_attn_mlp_only.gguf`)
 4. Launches CUDA0 llama-server with BOTH hot-swappable WSP adapters
 5. Enforces fail-fast CUDA speed gate (>= 25 tok/s)
-6. Immediately executes official BigCodeBench-Hard v0.1.4 (N=20, 4 paired conditions + WSP compliance)
+6. Immediately executes BigCodeBench-Hard v0.1.4 (N=20, paired conditions, resuming from
+   an existing raw_ablit checkpoint when present, plus the compliance probe)
    saving checkpoints after EVERY condition to `/results_bcb_hard_colab.json`
 7. Shuts down llama-server cleanly on exit.
 """

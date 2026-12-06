@@ -701,7 +701,7 @@ def main():
     p.add_argument("--effort", default="medium")
     p.add_argument("--max-tokens", type=int, default=2048)
     p.add_argument("--mode", choices=["both", "raw", "v1", "v2"], default="both")
-    p.add_argument("--out", default=str(SCRIPT_DIR / "results" / "bench_hard_domain_0cu.json"))
+    p.add_argument("--out", default=str(SCRIPT_DIR / "results" / "run_dev_suite.json"))
     args = p.parse_args()
 
     out_path = Path(args.out)

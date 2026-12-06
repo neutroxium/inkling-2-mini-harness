@@ -1,0 +1,7 @@
+{
+  "path": "models/abliteration_lora_mrfakename/abliteration-lora.gguf",
+  "n_tensors": 68,
+  "n_targets": 34,
+  "roundtrip_max_abs_err": 0.0,
+  "min_cross_layer_abs_cos": 1.0
+}

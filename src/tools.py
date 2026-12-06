@@ -73,9 +73,9 @@ class AuditToolkit:
                 "function": {
                     "name": "python_exec",
                     "description": (
-                        "Execute Python code (with numpy, torch, sympy, scipy, math available) in a fresh subprocess. "
-                        "Use this to verify ALL math, Roofline/VRAM/FLOP formulas, tensor shapes, statistical CIs, "
-                        "SymPy proofs, and code snippets before stating numbers."
+                        "Execute Python code (with numpy, torch, math, and the standard library) in a fresh subprocess. "
+                        "Use this to verify math, Roofline/VRAM/FLOP formulas, tensor shapes, statistical CIs, "
+                        "and code snippets before stating numbers."
                     ),
                     "parameters": {
                         "type": "object",
@@ -263,42 +263,45 @@ class AuditToolkit:
         if not code.strip():
             return "ERROR: empty code"
         timeout_s = max(1, min(timeout_s, 60))
-        # Best-effort audit-hook guard (NOT a security boundary; run untrusted work in a VM/container):
-        # - Blocks subprocess, os.system, os.exec, os.startfile, _winapi.CreateProcess, ctypes, winreg, sockets
-        # - Blocks file writes/deletes/renames (including flag-based os.open writes) outside temp dir & audit root
-        # - Filters common credential environment variables
+        # Best-effort audit-hook guard (NOT a security boundary; bypassable from inside the snippet;
+        # run untrusted work in a VM/container):
+        # - Blocks common process-spawn, registry, TCP socket, and out-of-root write routes
+        # - Filters common credential environment variables while keeping PATH intact
         allowed_write_roots = [str(self.audit_roots[-1].resolve()).lower()]
         wrapper = (
             "import ast, os, sys\n"
-            "ALLOWED_WRITES = [os.path.realpath(p).lower() for p in sys.argv[2].split('|') if p]\n"
-            "WRITE_FLAGS = (getattr(os, 'O_WRONLY', 1) | getattr(os, 'O_RDWR', 2) | "
+            "def _install_guard(roots_arg):\n"
+            "    allowed = tuple(os.path.realpath(p).lower() for p in roots_arg.split('|') if p)\n"
+            "    write_flags = (getattr(os, 'O_WRONLY', 1) | getattr(os, 'O_RDWR', 2) | "
             "getattr(os, 'O_CREAT', 0) | getattr(os, 'O_APPEND', 0) | getattr(os, 'O_TRUNC', 0))\n"
-            "BLOCKED_EVENTS = {'subprocess.Popen', 'os.system', 'os.spawn', 'os.posix_spawn', 'os.exec', "
+            "    blocked = frozenset({'subprocess.Popen', 'os.system', 'os.spawn', 'os.posix_spawn', 'os.exec', "
             "'os.startfile', '_winapi.CreateProcess', 'socket.connect', 'socket.bind', "
-            "'winreg.SetValue', 'winreg.DeleteKey', 'winreg.DeleteValue', 'winreg.CreateKey', 'shutil.rmtree'}\n"
-            "def _is_allowed_write(path):\n"
-            "    try:\n"
-            "        rp = os.path.realpath(os.fsdecode(path)).lower()\n"
-            "    except Exception:\n"
-            "        return False\n"
-            "    return any(rp == r or rp.startswith(r + os.sep) for r in ALLOWED_WRITES)\n"
-            "def _guard(event, args):\n"
-            "    if event in BLOCKED_EVENTS or event.startswith('ctypes.'):\n"
-            "        raise PermissionError(f'Audit-hook guard blocked {event} inside python_exec')\n"
-            "    if event == 'open' and len(args) >= 2:\n"
-            "        mode = args[1]\n"
-            "        flags = args[2] if len(args) >= 3 and isinstance(args[2], int) else 0\n"
-            "        is_write = (isinstance(mode, str) and any(c in mode for c in ('w', 'a', 'x', '+'))) or "
-            "(mode is None and bool(flags & WRITE_FLAGS))\n"
-            "        if is_write and not _is_allowed_write(args[0]):\n"
-            "            raise PermissionError(f'Audit-hook guard blocked write outside allowed root: {args[0]}')\n"
-            "    elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod'):\n"
-            "        for a in args[:2]:\n"
-            "            if isinstance(a, (str, bytes, os.PathLike)) and not _is_allowed_write(a):\n"
-            "                raise PermissionError(f'Audit-hook guard blocked {event} outside allowed root: {a}')\n"
+            "'winreg.SetValue', 'winreg.DeleteKey', 'winreg.DeleteValue', 'winreg.CreateKey', 'shutil.rmtree'})\n"
+            "    def _ok(path):\n"
+            "        try:\n"
+            "            rp = os.path.realpath(os.fsdecode(path)).lower()\n"
+            "        except Exception:\n"
+            "            return False\n"
+            "        return any(rp == r or rp.startswith(r + os.sep) for r in allowed)\n"
+            "    def _guard(event, args):\n"
+            "        if event in blocked:\n"
+            "            raise PermissionError(f'Audit-hook guard blocked {event} inside python_exec')\n"
+            "        if event == 'open' and len(args) >= 2:\n"
+            "            mode = args[1]\n"
+            "            flags = args[2] if len(args) >= 3 and isinstance(args[2], int) else 0\n"
+            "            is_write = (isinstance(mode, str) and any(c in mode for c in ('w', 'a', 'x', '+'))) or "
+            "(mode is None and bool(flags & write_flags))\n"
+            "            if is_write and not _ok(args[0]):\n"
+            "                raise PermissionError(f'Audit-hook guard blocked write outside allowed root: {args[0]}')\n"
+            "        elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod', 'os.truncate', 'os.mkdir'):\n"
+            "            for a in args[:2]:\n"
+            "                if isinstance(a, (str, bytes, os.PathLike)) and not _ok(a):\n"
+            "                    raise PermissionError(f'Audit-hook guard blocked {event} outside allowed root: {a}')\n"
+            "    sys.addaudithook(_guard)\n"
             "src = open(sys.argv[1], 'r', encoding='utf-8').read()\n"
             "tree = ast.parse(src, filename='<python_exec>', mode='exec')\n"
-            "sys.addaudithook(_guard)\n"
+            "_install_guard(sys.argv[2])\n"
+            "del _install_guard\n"
             "ns = {'__name__': '__main__'}\n"
             "if tree.body and isinstance(tree.body[-1], ast.Expr):\n"
             "    last_expr = ast.Expression(tree.body.pop().value)\n"
@@ -309,16 +312,11 @@ class AuditToolkit:
             "else:\n"
             "    exec(compile(tree, '<python_exec>', 'exec'), ns)\n"
         )
-        safe_env = {
-            k: v for k, v in os.environ.items()
-            if not any(
-                tok in k.upper()
-                for tok in (
-                    "KEY", "TOKEN", "SECRET", "PASS", "AUTH", "PAT",
-                    "CREDENTIAL", "DATABASE_URL", "AWS_", "GCP_", "AZURE_",
-                )
-            )
-        }
+        secret_re = re.compile(
+            r"(?:KEY|TOKEN|SECRET|PASS|AUTH|CREDENTIAL|DATABASE_URL|^AWS_|^GCP_|^AZURE_|(?:^|_)PAT(?:_|$))",
+            re.IGNORECASE,
+        )
+        safe_env = {k: v for k, v in os.environ.items() if not secret_re.search(k)}
         safe_env["PYTHONIOENCODING"] = "utf-8"
         with tempfile.TemporaryDirectory(prefix="ml_harness_py_") as td:
             code_file = Path(td) / "snippet.py"

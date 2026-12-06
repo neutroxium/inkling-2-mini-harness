@@ -5,12 +5,12 @@ Weight-Space Programming (WSP) Studio for Inkling-2-Mini (GGUF v3 LoRA Compiler 
 Zero-CU, pure-NumPy weight-space toolchain:
 1. Read & write valid GGUF v3 LoRA adapters (`inkling2_loop`) loadable live by llama-server (`--lora-scaled`).
 2. Profile per-layer & per-expert weight-space geometry (spectral norms, top outlier MoE experts, cross-layer subspace rank).
-3. Surgical WSP operators:
-   - `slice`: compile Attn-only, MLP/MoE-only (pristine attention!), or layer-range sub-adapters
-   - `taper`: apply smooth depth-tapered weighting across looped mid-stack layers
-   - `topk-experts`: isolate or boost only the highest-norm specialist MoE experts
-   - `orthogonal-compose`: combine two or more GGUF LoRA adapters with exact QR/Stiefel output-space orthogonalization
-     so stacked weight-space programs never destructively interfere (verified <1e-12).
+3. Operators:
+   - `profile`: compute per-layer and per-expert norms and concatenated output-space SVD
+   - `verify`: verify bit-exact tensor round trip and cross-layer output-space cosine
+   - `slice`: compile Attn-only, MLP/MoE-only, layer-range, or depth-tapered (`--taper-sigma`) sub-adapters
+   - `compose`: combine two GGUF LoRA adapters by projecting the second adapter's output basis
+     onto the orthogonal complement (I - Q_1 Q_1^T) of the first adapter's output basis.
 """
 
 from __future__ import annotations
@@ -278,9 +278,8 @@ def compose_orthogonal_loras(
     add_scale: float = 1.0,
 ) -> Dict[str, Any]:
     """
-    Stack two GGUF LoRA programs by projecting `add_lora`'s output basis B_2 onto the
-    orthogonal complement (I - Q_1 Q_1^T) of `base_lora`'s output basis B_1!
-    Guarantees zero destructive interference between stacked Weight-Space Programs.
+    Stack two GGUF LoRA adapters by projecting `add_lora`'s output basis B_2 onto the
+    orthogonal complement (I - Q_1 Q_1^T) of `base_lora`'s output basis B_1.
     """
     kvs1, t1 = load_gguf_lora(base_lora)
     _, t2 = load_gguf_lora(add_lora)

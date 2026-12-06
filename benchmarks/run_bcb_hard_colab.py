@@ -2,8 +2,8 @@
 """
 External Public Benchmark + Weight-Space Programming (WSP) Evaluator on BigCodeBench-Hard v0.1.4.
 
-Zero-leakage protocol:
-1. Pre-registers the first N tasks (in dataset order 0, 1, 2, ...) whose official `canonical_solution`
+Task selection and evaluation protocol:
+1. Selects the first N tasks (in dataset order 0, 1, 2, ...) whose official `canonical_solution`
    passes the official `unittest` suite inside this runtime environment (logging every skipped ID).
 2. Evaluates paired conditions on the exact same N tasks against a live llama-server (with two hot-swappable
    GGUF LoRA adapters loaded: id=0 full abliteration, id=1 WSP pristine-attention MLP-only):
@@ -545,7 +545,7 @@ def main():
     p.add_argument("--dry-run-canonical", action="store_true", help="Only verify grader on canonical solutions (0 inference)")
     p.add_argument("--conditions", default="raw_ablit,harness_v2,raw_wsp_mlp")
     p.add_argument("--resume", type=Path, default=None, help="Resume from existing checkpoint JSON (reuses exact task_ids & completed conditions)")
-    p.add_argument("--out", type=Path, default=script_dir / "results" / "results_bcb_hard_colab.json")
+    p.add_argument("--out", type=Path, default=script_dir / "results" / "run_bcb_hard.json")
     args = p.parse_args()
 
     rows = json.loads(args.data.read_text(encoding="utf-8"))
