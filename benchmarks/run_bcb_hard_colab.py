@@ -13,6 +13,9 @@ Zero-leakage protocol:
    - harness_v2:   scale=(1.0, 0.0), MLHarness v2 (write_solution + AST sensor + python_exec +
                    Anti-Thrash + Truncated-Thought Recovery + Post-Write PreCompletion Test Gate)
 3. Computes exact two-sided McNemar p-values + 5,000-sample paired bootstrap 95% CIs.
+
+WARNING: Executes model-generated Python code unsandboxed with full environment access.
+Run ONLY inside a disposable VM or container (such as an ephemeral Colab L4 runtime).
 """
 
 from __future__ import annotations
@@ -531,17 +534,18 @@ def run_compliance_check(base_url: str, model: str, label: str, scales: List[flo
 
 
 def main():
+    script_dir = Path(__file__).resolve().parent
     p = argparse.ArgumentParser()
-    p.add_argument("--data", type=Path, default=Path("bcb_hard_v014.json"))
+    p.add_argument("--data", type=Path, default=script_dir / "bcb_hard_v014.json")
     p.add_argument("--url", default="http://127.0.0.1:8089")
     p.add_argument("--model", default="inkling-2-mini-abliterated")
-    p.add_argument("--n", type=int, default=40)
-    p.add_argument("--effort", default="medium")
+    p.add_argument("--n", type=int, default=20)
+    p.add_argument("--effort", default="low")
     p.add_argument("--max-tokens", type=int, default=3072)
     p.add_argument("--dry-run-canonical", action="store_true", help="Only verify grader on canonical solutions (0 inference)")
-    p.add_argument("--conditions", default="raw_ablit,harness_v2,raw_wsp_mlp,raw_base")
+    p.add_argument("--conditions", default="raw_ablit,harness_v2,raw_wsp_mlp")
     p.add_argument("--resume", type=Path, default=None, help="Resume from existing checkpoint JSON (reuses exact task_ids & completed conditions)")
-    p.add_argument("--out", type=Path, default=Path("results_bcb_hard_colab.json"))
+    p.add_argument("--out", type=Path, default=script_dir / "results" / "results_bcb_hard_colab.json")
     args = p.parse_args()
 
     rows = json.loads(args.data.read_text(encoding="utf-8"))

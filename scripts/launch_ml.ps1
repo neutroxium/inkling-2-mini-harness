@@ -23,7 +23,7 @@ if ($Url -eq "http://127.0.0.1:8089") {
     & (Join-Path $PSScriptRoot "start_server.ps1") -Port 8089
 }
 
-$argsList = @((Join-Path $PSScriptRoot "ml_harness.py"), "--url", $Url, "--mode", $Mode, "--effort", $Effort)
+$argsList = @((Join-Path $Root "src\ml_harness.py"), "--url", $Url, "--mode", $Mode, "--effort", $Effort)
 if ($Verify) { $argsList += "--verify" }
 if ($Plato) { $argsList += "--plato" }
 if ($Contrast) { $argsList += "--contrast" }

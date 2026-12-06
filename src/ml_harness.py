@@ -779,8 +779,8 @@ def main() -> None:
         )
     except Exception as exc:
         print(f"{RED}Failed to connect to llama-server at {args.url}: {exc}{RESET}")
-        print("Start local server: .\\chat_harness\\start_server.ps1")
-        print("Or Colab GPU tunnel: .\\chat_harness\\colab_serve.ps1 -Gpu L4")
+        print("Start local server: .\\scripts\\start_server.ps1")
+        print("Or pass --url http://<host>:<port> for a remote llama-server.")
         sys.exit(1)
 
     if args.prompt is not None:

@@ -12,14 +12,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$VulkanExe = Join-Path $PSScriptRoot "bin_vulkan\llama-server.exe"
-$CpuExe    = Join-Path $PSScriptRoot "bin\llama-server.exe"
-# Empirical benchmark: -march=native CPU (--no-repack) hits 10.4 tok/s vs 5.4-10.0 tok/s split Vulkan due to looped MoE + LoRA PCIe bounce
+$VulkanExe = Join-Path $Root "bin_vulkan\llama-server.exe"
+$CpuExe    = Join-Path $Root "bin\llama-server.exe"
+# Empirical benchmark: -march=native CPU (--no-repack) hits 10.4 tok/s vs 5.4-10.0 tok/s split Vulkan
 $UseVulkan = $Vulkan -and (Test-Path $VulkanExe)
 $ServerExe = if ($UseVulkan) { $VulkanExe } else { $CpuExe }
 $ModelPath = Join-Path $Root "models\inkling2_mini_iq4xs\Inkling-2-Mini-UD-IQ4_XS.gguf"
 $LoraPath  = Join-Path $Root "models\abliteration_lora_mrfakename\abliteration-lora.gguf"
-$LogDir    = Join-Path $PSScriptRoot "logs"
+$LogDir    = Join-Path $Root "logs"
 $LogFile   = Join-Path $LogDir "server.log"
 
 if (-not (Test-Path $ServerExe)) { throw "Missing llama-server.exe at $ServerExe" }

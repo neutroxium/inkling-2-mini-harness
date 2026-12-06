@@ -317,12 +317,55 @@ def compose_orthogonal_loras(
     return {"out_path": str(out_path), "n_tensors": len(merged), "max_ortho_err": max_ortho_err}
 
 
+def verify_adapter(lora_path: Path) -> Dict[str, Any]:
+    """Verify bit-exact GGUF tensor round-trip and measure cross-layer output-space cosine."""
+    import tempfile
+
+    kvs, tensors = load_gguf_lora(lora_path)
+    with tempfile.TemporaryDirectory(prefix="wsp_verify_") as td:
+        rt_path = Path(td) / "roundtrip.gguf"
+        write_gguf_lora(rt_path, kvs, tensors)
+        _, rt_tensors = load_gguf_lora(rt_path)
+        max_abs_err = 0.0
+        for name, arr in tensors.items():
+            diff = float(np.max(np.abs(arr.astype(np.float64) - rt_tensors[name].astype(np.float64))))
+            max_abs_err = max(max_abs_err, diff)
+
+    # Cross-layer output-space cosine alignment across all .lora_b vectors
+    vecs = []
+    for k, arr in sorted(tensors.items()):
+        if not k.endswith(".lora_b"):
+            continue
+        if arr.ndim == 2:
+            v = arr[:, 0].astype(np.float64)
+        else:
+            v = arr[0, :, 0].astype(np.float64)
+        n = float(np.linalg.norm(v))
+        if n > 0:
+            vecs.append(v / n)
+    min_abs_cos = 1.0
+    if len(vecs) >= 2:
+        ref = vecs[0]
+        min_abs_cos = min(abs(float(np.dot(ref, v))) for v in vecs[1:])
+
+    return {
+        "path": str(lora_path),
+        "n_tensors": len(tensors),
+        "n_targets": len(tensors) // 2,
+        "roundtrip_max_abs_err": max_abs_err,
+        "min_cross_layer_abs_cos": round(min_abs_cos, 6),
+    }
+
+
 def main():
     p = argparse.ArgumentParser(description="Weight-Space Programming (WSP) Studio for Inkling-2-Mini")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sp = sub.add_parser("profile", help="Profile weight-space geometry & outlier MoE experts")
     sp.add_argument("lora", type=Path)
+
+    sv = sub.add_parser("verify", help="Verify bit-exact GGUF tensor round-trip and cross-layer |cos|")
+    sv.add_argument("lora", type=Path)
 
     ss = sub.add_parser("slice", help="Compile surgical WSP sub-adapter (mlp_only / attn_only / tapered)")
     ss.add_argument("src", type=Path)
@@ -341,6 +384,8 @@ def main():
     args = p.parse_args()
     if args.cmd == "profile":
         print(json.dumps(profile_adapter(args.lora), indent=2))
+    elif args.cmd == "verify":
+        print(json.dumps(verify_adapter(args.lora), indent=2))
     elif args.cmd == "slice":
         print(json.dumps(compile_surgical_slice(args.src, args.out, args.kind, args.min_layer, args.max_layer, args.taper_sigma), indent=2))
     elif args.cmd == "compose":

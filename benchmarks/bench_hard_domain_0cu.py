@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 """
-Hard 11-Task / 30-Check Auto-Graded Benchmark:
-  Track A (4 SWE-Bench-style repos, 12 hidden unit tests)
-  Track B (4 Hard ML/AI Math & 2026 Frontier Domain tasks, 9 exact checks)
-  Track C (3 Hard ML/Systems Security & Reliability Audits, 9 exact checks)
+In-Sample 10-Task / 30-Check Development Benchmark:
+  Track A (4 SWE-style repos, 12 hidden unit tests)
+  Track B (3 Hard ML/AI Math & 2026 Domain tasks, 9 exact checks)
+  Track C (3 ML/Systems Security & Reliability Audits, 9 keyword checks)
 
-Fairness rule:
-- NO-HARNESS receives the full source file inline in the prompt (so it never fails merely
-  for lacking file read access) and outputs a patched Python code block or audit report.
-- YES-HARNESS runs in an isolated copy of the repo (hidden tests are NEVER inside the repo)
-  with native tool calling (read_file, edit_file+AST sensor, python_exec, kb_search, scratchpad),
-  2026 KB RAG, Inkling-2-Mini optimal sampling, and optional Plato/LoopCD/Verify stages.
+WARNING: Executes model-written Python code unsandboxed. Run only in a disposable VM or container.
 """
 
 from __future__ import annotations
@@ -28,7 +23,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
+SRC_DIR = SCRIPT_DIR.parent / "src"
+for _p in (str(SRC_DIR), str(SCRIPT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from ml_harness import MLHarness
 
@@ -703,7 +701,7 @@ def main():
     p.add_argument("--effort", default="medium")
     p.add_argument("--max-tokens", type=int, default=2048)
     p.add_argument("--mode", choices=["both", "raw", "v1", "v2"], default="both")
-    p.add_argument("--out", default=str(SCRIPT_DIR / "logs" / "bench_hard_domain_0cu.json"))
+    p.add_argument("--out", default=str(SCRIPT_DIR / "results" / "bench_hard_domain_0cu.json"))
     args = p.parse_args()
 
     out_path = Path(args.out)

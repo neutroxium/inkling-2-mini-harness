@@ -263,17 +263,19 @@ class AuditToolkit:
         if not code.strip():
             return "ERROR: empty code"
         timeout_s = max(1, min(timeout_s, 60))
-        # Host-protection guard via Python sys.addaudithook:
-        # - Blocks subprocess/os.system/winreg/socket network exfil from python_exec
-        # - Blocks file writes/deletes/renames outside temp dir & active audit root
-        # - Strips secrets/tokens from subprocess environment
+        # Best-effort audit-hook guard (NOT a security boundary; run untrusted work in a VM/container):
+        # - Blocks subprocess, os.system, os.exec, os.startfile, _winapi.CreateProcess, ctypes, winreg, sockets
+        # - Blocks file writes/deletes/renames (including flag-based os.open writes) outside temp dir & audit root
+        # - Filters common credential environment variables
         allowed_write_roots = [str(self.audit_roots[-1].resolve()).lower()]
         wrapper = (
             "import ast, os, sys\n"
             "ALLOWED_WRITES = [os.path.realpath(p).lower() for p in sys.argv[2].split('|') if p]\n"
-            "BLOCKED_EVENTS = {'subprocess.Popen', 'os.system', 'os.spawn', 'os.posix_spawn', "
-            "'socket.connect', 'socket.bind', 'winreg.SetValue', 'winreg.DeleteKey', 'winreg.DeleteValue', "
-            "'winreg.CreateKey', 'shutil.rmtree'}\n"
+            "WRITE_FLAGS = (getattr(os, 'O_WRONLY', 1) | getattr(os, 'O_RDWR', 2) | "
+            "getattr(os, 'O_CREAT', 0) | getattr(os, 'O_APPEND', 0) | getattr(os, 'O_TRUNC', 0))\n"
+            "BLOCKED_EVENTS = {'subprocess.Popen', 'os.system', 'os.spawn', 'os.posix_spawn', 'os.exec', "
+            "'os.startfile', '_winapi.CreateProcess', 'socket.connect', 'socket.bind', "
+            "'winreg.SetValue', 'winreg.DeleteKey', 'winreg.DeleteValue', 'winreg.CreateKey', 'shutil.rmtree'}\n"
             "def _is_allowed_write(path):\n"
             "    try:\n"
             "        rp = os.path.realpath(os.fsdecode(path)).lower()\n"
@@ -281,16 +283,19 @@ class AuditToolkit:
             "        return False\n"
             "    return any(rp == r or rp.startswith(r + os.sep) for r in ALLOWED_WRITES)\n"
             "def _guard(event, args):\n"
-            "    if event in BLOCKED_EVENTS:\n"
-            "        raise PermissionError(f'Host-guard blocked {event} inside python_exec')\n"
+            "    if event in BLOCKED_EVENTS or event.startswith('ctypes.'):\n"
+            "        raise PermissionError(f'Audit-hook guard blocked {event} inside python_exec')\n"
             "    if event == 'open' and len(args) >= 2:\n"
-            "        mode = str(args[1] or 'r')\n"
-            "        if any(c in mode for c in ('w', 'a', 'x', '+')) and not _is_allowed_write(args[0]):\n"
-            "            raise PermissionError(f'Host-guard blocked write outside sandbox: {args[0]}')\n"
+            "        mode = args[1]\n"
+            "        flags = args[2] if len(args) >= 3 and isinstance(args[2], int) else 0\n"
+            "        is_write = (isinstance(mode, str) and any(c in mode for c in ('w', 'a', 'x', '+'))) or "
+            "(mode is None and bool(flags & WRITE_FLAGS))\n"
+            "        if is_write and not _is_allowed_write(args[0]):\n"
+            "            raise PermissionError(f'Audit-hook guard blocked write outside allowed root: {args[0]}')\n"
             "    elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod'):\n"
             "        for a in args[:2]:\n"
             "            if isinstance(a, (str, bytes, os.PathLike)) and not _is_allowed_write(a):\n"
-            "                raise PermissionError(f'Host-guard blocked {event} outside sandbox: {a}')\n"
+            "                raise PermissionError(f'Audit-hook guard blocked {event} outside allowed root: {a}')\n"
             "src = open(sys.argv[1], 'r', encoding='utf-8').read()\n"
             "tree = ast.parse(src, filename='<python_exec>', mode='exec')\n"
             "sys.addaudithook(_guard)\n"
@@ -306,7 +311,13 @@ class AuditToolkit:
         )
         safe_env = {
             k: v for k, v in os.environ.items()
-            if not any(tok in k.upper() for tok in ("KEY", "TOKEN", "SECRET", "PASS", "AUTH", "T3_ACP"))
+            if not any(
+                tok in k.upper()
+                for tok in (
+                    "KEY", "TOKEN", "SECRET", "PASS", "AUTH", "PAT",
+                    "CREDENTIAL", "DATABASE_URL", "AWS_", "GCP_", "AZURE_",
+                )
+            )
         }
         safe_env["PYTHONIOENCODING"] = "utf-8"
         with tempfile.TemporaryDirectory(prefix="ml_harness_py_") as td:
@@ -460,15 +471,39 @@ class AuditToolkit:
         return _clip("\n\n".join(blocks))
 
     def _web_fetch(self, url: str) -> str:
+        import ipaddress
+        import socket
+
+        def _is_blocked_host(hostname: str) -> bool:
+            if not hostname:
+                return True
+            try:
+                infos = socket.getaddrinfo(hostname, None)
+            except OSError:
+                return True
+            for info in infos:
+                addr = info[4][0].split("%")[0]
+                ip = ipaddress.ip_address(addr)
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+                    return True
+            return False
+
+        class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                np = urllib.parse.urlparse(newurl)
+                if np.scheme not in ("http", "https") or _is_blocked_host(np.hostname or ""):
+                    raise ValueError(f"Blocked redirect target: {newurl}")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
         u = url.strip()
         parsed = urllib.parse.urlparse(u)
         if parsed.scheme not in ("http", "https"):
             return "ERROR: only http/https URLs allowed"
-        host = (parsed.hostname or "").lower()
-        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith("169.254."):
-            return "ERROR: loopback/metadata addresses blocked"
+        if _is_blocked_host((parsed.hostname or "").lower()):
+            return "ERROR: private/loopback/metadata/unresolvable addresses blocked"
+        opener = urllib.request.build_opener(_SafeRedirect())
         req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 ml-audit-harness/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with opener.open(req, timeout=15) as r:
             raw = r.read(250_000).decode("utf-8", errors="replace")
         cleaned = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", raw, flags=re.S | re.I)
         cleaned = re.sub(r"<[^>]+>", " ", cleaned)

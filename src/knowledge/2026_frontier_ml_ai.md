@@ -1,7 +1,7 @@
 # 2025–2026 Frontier ML & AI Knowledge Base
 
 ## 1. Looped & Recurrent-Depth Transformers (2025–2026)
-- **Inkling-2-Mini (`inkling2_loop`)**: 26.07B total parameter sparse Mixture-of-Experts (128 experts/layer, 2304 hidden dim, 200,058 vocab, 1M trained context) with native looped-depth recurrence and `<think>` reasoning trace support. Quantized `IQ4_XS` is ~15.0 GB (4.25 bpw) and runs at ~10 tok/s on mid-range CPU or ~80–120+ tok/s on an L4 (24 GB VRAM).
+- **Inkling-2-Mini (`inkling2_loop`)**: 26.07B total parameter sparse Mixture-of-Experts (128 experts/layer, 2304 hidden dim, 200,058 vocab, 1M trained context) with native looped-depth recurrence and `<think>` reasoning trace support. Quantized `IQ4_XS` is ~15.0 GB (4.25 bpw) and runs at ~10.4 tok/s decode on mid-range CPU (`-march=native --no-repack`) or ~29.4 tok/s decode (~529 tok/s prompt) on an L4 (24 GB VRAM, `IQ4_NL` + LoRA).
 - **Training-Free Looped Transformers (`arXiv:2605.23872`, Chen et al., May 2026)**:
   - Views pre-norm transformer blocks as forward Euler steps on a residual ODE and loops a contiguous mid-stack window `[a, b)` with damped sub-steps.
   - Critical engineering findings from forensic auditing:

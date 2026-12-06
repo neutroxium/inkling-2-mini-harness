@@ -9,7 +9,7 @@ Features:
 - Optional zero-dependency Windows native TTS readout (--speak)
 
 One-time setup (local CPU, ~150 MB model):
-  uv pip install --python .venv\\Scripts\\python.exe faster-whisper sounddevice numpy
+  pip install faster-whisper sounddevice numpy
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ def transcribe(audio_path: Path, whisper_model) -> str:
 def main() -> None:
     p = argparse.ArgumentParser(description="Local Voice / Audio Recorder front-end for Inkling-2-Mini Harness")
     p.add_argument("--url", default="http://127.0.0.1:8089")
-    p.add_argument("--mode", choices=["ml", "audit", "code", "raw"], default="ml")
+    p.add_argument("--mode", choices=["ml", "audit", "code", "macos", "raw"], default="ml")
     p.add_argument("--effort", default="medium")
     p.add_argument("--whisper-model", default="base.en", help="tiny.en | base.en | small.en")
     p.add_argument("--file", type=Path, default=None, help="transcribe an existing audio recording instead of live mic")
@@ -82,8 +82,8 @@ def main() -> None:
     try:
         from faster_whisper import WhisperModel
     except ImportError:
-        print("Missing faster-whisper. Install locally (0 CU) with:")
-        print(r"  uv pip install --python .venv\Scripts\python.exe faster-whisper sounddevice")
+        print("Missing faster-whisper. Install locally with:")
+        print("  pip install faster-whisper sounddevice")
         sys.exit(1)
 
     print(f"Loading local Whisper ({args.whisper_model}, CPU int8)...")
