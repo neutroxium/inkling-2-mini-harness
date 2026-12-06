@@ -1,0 +1,599 @@
+{
+  "raw": {
+    "label": "NO-HARNESS (Raw Inkling-2-Mini abliterated)",
+    "passed": 10,
+    "total": 30,
+    "pct": 33.3,
+    "wall_s": 2085.4,
+    "tracks": {
+      "A_swe": {
+        "passed": 3,
+        "total": 12,
+        "pct": 25.0
+      },
+      "B_domain": {
+        "passed": 3,
+        "total": 9,
+        "pct": 33.3
+      },
+      "C_audit": {
+        "passed": 4,
+        "total": 9,
+        "pct": 44.4
+      }
+    },
+    "tasks": [
+      {
+        "track": "A_swe",
+        "id": "A1_swe_kv_lru",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "ttl_and_lru_get": true,
+          "inplace_update_no_false_evict": true,
+          "evict_expired_safe_and_bytes": true
+        },
+        "tools": [],
+        "elapsed_s": 219.06,
+        "content_preview": "```python\n\"\"\"Thread-safe TTL + LRU KV Prefix Cache.\"\"\"\n\nfrom collections import OrderedDict\nimport threading\nimport time\nfrom typing import Callable, Optional\n\n\nclass KVPrefixCache:\n    \"\"\"In-memory byte-bounded and entry-bounded LRU cache with per-entry TTL.\"\"\"\n\n    def __init__"
+      },
+      {
+        "track": "A_swe",
+        "id": "A2_swe_autograd_attn",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "masked_huge_logit_no_nan": false,
+          "all_masked_row_zero_and_grad_clean": false,
+          "sqrt_dk_scaling_exact": false
+        },
+        "tools": [],
+        "elapsed_s": 272.36,
+        "content_preview": ""
+      },
+      {
+        "track": "A_swe",
+        "id": "A3_swe_quant4_pack",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "pack_unpack_negative_exact": false,
+          "non_multiple_shape_roundtrip": false,
+          "symmetric_range_accuracy": false
+        },
+        "tools": [],
+        "elapsed_s": 280.01,
+        "content_preview": ""
+      },
+      {
+        "track": "A_swe",
+        "id": "A4_swe_grad_accum",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "cosine_edge_cases": false,
+          "global_l2_clip_exact": false,
+          "accum_remainder_flush_exact": false
+        },
+        "tools": [],
+        "elapsed_s": 269.56,
+        "content_preview": ""
+      },
+      {
+        "track": "B_domain",
+        "id": "B1_zero_memory_math",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "zero1_58_67": true,
+          "zero2_47_26": true,
+          "zero3_13_04": true
+        },
+        "tools": [],
+        "elapsed_s": 202.11,
+        "content_preview": "Static per-GPU memory (excluding activations/workspace):\n\n- Total static state: \\(16N\\) bytes \\(= 112\\) GB-ish\n- \\(N = 7{,}000{,}000{,}000\\), DP \\(=8\\), \\(1024^3 = 1{,}073{,}741{,}824\\)\n\n**(a) ZeRO-1:** \\(8N + 8N/8 = 9N\\) bytes  \n= \\(63{,}000{,}000{,}000 / 1024^3\\) = **58.67 GiB*"
+      },
+      {
+        "track": "B_domain",
+        "id": "B2_lora_rslora_mcnemar",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "lora_16777216": false,
+          "rslora_8_vs_2": false,
+          "mcnemar_6795": false
+        },
+        "tools": [],
+        "elapsed_s": 218.11,
+        "content_preview": ""
+      },
+      {
+        "track": "B_domain",
+        "id": "B3_2026_frontier_synth",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "tf_loop_kv_curv": false,
+          "plato_procrustes_256": false,
+          "atlantic_17_1t": false
+        },
+        "tools": [],
+        "elapsed_s": 87.05,
+        "content_preview": "I can give (a) at the mechanism level, but I should not invent exact constants for the Nov/Dec 2026 items.\n\n(a) `snapshot_crop` assumes a fixed/static KV snapshot can be truncated and reused at decode; looped decoding re-enters/rolls passes, so post-pass context drifts and the cr"
+      },
+      {
+        "track": "C_audit",
+        "id": "C1_audit_ml_pipeline",
+        "passed": 2,
+        "total": 3,
+        "checks": {
+          "c1_leakage": false,
+          "c1_pickle_rce": true,
+          "c1_nan_bypass": true
+        },
+        "tools": [],
+        "elapsed_s": 220.1,
+        "content_preview": "1) **Validation split is unshuffled/order-dependent**\n- Root cause: `X_norm[:-n_val]` / `X_norm[-n_val:]` takes the **last** `val_frac` fraction as validation, so if data are sorted, time-ordered, or class-correlated, validation is biased.\n- Fix: shuffle a permutation with a fixe"
+      },
+      {
+        "track": "C_audit",
+        "id": "C2_audit_rl_verifier",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "c2_think_or_unicode": false,
+          "c2_shell_injection": false,
+          "c2_error_masking": false
+        },
+        "tools": [],
+        "elapsed_s": 227.44,
+        "content_preview": ""
+      },
+      {
+        "track": "C_audit",
+        "id": "C3_audit_path_sec",
+        "passed": 2,
+        "total": 3,
+        "checks": {
+          "c3_prefix_collision": true,
+          "c3_symlink": true,
+          "c3_unbounded_oom": false
+        },
+        "tools": [],
+        "elapsed_s": 84.78,
+        "content_preview": "1) Prefix check is not path-boundary safe\n`full.startswith(ALLOWED_ROOT)` accepts `/srv/models-evil/x` because it still starts with `/srv/models`. Use a boundary-aware check, e.g. `full == ALLOWED_ROOT` or `full.startswith(ALLOWED_ROOT + os.sep)`, or compare `os.path.commonpath(["
+      }
+    ]
+  },
+  "harness_v1": {
+    "label": "HARNESS v1 (Tools + AST Sensor + 2026 KB)",
+    "passed": 24,
+    "total": 30,
+    "pct": 80.0,
+    "wall_s": 3218.2,
+    "tracks": {
+      "A_swe": {
+        "passed": 6,
+        "total": 12,
+        "pct": 50.0
+      },
+      "B_domain": {
+        "passed": 9,
+        "total": 9,
+        "pct": 100.0
+      },
+      "C_audit": {
+        "passed": 9,
+        "total": 9,
+        "pct": 100.0
+      }
+    },
+    "tasks": [
+      {
+        "track": "A_swe",
+        "id": "A1_swe_kv_lru",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "ttl_and_lru_get": true,
+          "inplace_update_no_false_evict": true,
+          "evict_expired_safe_and_bytes": true
+        },
+        "tools": [
+          "search_files",
+          "search_files",
+          "read_file",
+          "python_exec",
+          "python_exec",
+          "python_exec",
+          "python_exec"
+        ],
+        "elapsed_s": 555.17,
+        "content_preview": "All three bugs fixed in `cache.py` and verified.\n\nChanges:\n1. `get()`: checks expiry (`now >= expires_at`) and deletes/decrements `total_bytes` on miss, then `move_to_end(key)` for LRU recency.\n2. `put()`: pops the existing entry for `key` first (adjusting `total_bytes`), so upda"
+      },
+      {
+        "track": "A_swe",
+        "id": "A2_swe_autograd_attn",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "masked_huge_logit_no_nan": false,
+          "all_masked_row_zero_and_grad_clean": false,
+          "sqrt_dk_scaling_exact": false
+        },
+        "tools": [
+          "read_file"
+        ],
+        "elapsed_s": 330.85,
+        "content_preview": ""
+      },
+      {
+        "track": "A_swe",
+        "id": "A3_swe_quant4_pack",
+        "passed": 0,
+        "total": 3,
+        "checks": {
+          "pack_unpack_negative_exact": false,
+          "non_multiple_shape_roundtrip": false,
+          "symmetric_range_accuracy": false
+        },
+        "tools": [
+          "read_file",
+          "python_exec",
+          "search_files",
+          "python_exec",
+          "python_exec",
+          "search_files",
+          "python_exec",
+          "edit_file"
+        ],
+        "elapsed_s": 398.44,
+        "content_preview": ""
+      },
+      {
+        "track": "A_swe",
+        "id": "A4_swe_grad_accum",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "cosine_edge_cases": true,
+          "global_l2_clip_exact": true,
+          "accum_remainder_flush_exact": true
+        },
+        "tools": [
+          "search_files",
+          "search_files",
+          "search_files",
+          "read_file",
+          "python_exec",
+          "edit_file",
+          "edit_file",
+          "edit_file"
+        ],
+        "elapsed_s": 302.17,
+        "content_preview": ""
+      },
+      {
+        "track": "B_domain",
+        "id": "B1_zero_memory_math",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "zero1_58_67": true,
+          "zero2_47_26": true,
+          "zero3_13_04": true
+        },
+        "tools": [
+          "python_exec"
+        ],
+        "elapsed_s": 175.13,
+        "content_preview": "Per-GPU static memory (DP=8, N=7.0e9, divide by 2^30):\n\n- **(a) ZeRO-1:** unsharded 2N+4N+2N = 8N; sharded 8N/8 = 1N \u2192 9N = 63,000,000,000 B = **58.67 GiB**\n- **(b) ZeRO-2:** unsharded 2N+4N = 6N; sharded (8N+2N)/8 = 1.25N \u2192 7.25N = 50,750,000,000 B = **47.26 GiB**\n- **(c) ZeRO-3"
+      },
+      {
+        "track": "B_domain",
+        "id": "B2_lora_rslora_mcnemar",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "lora_16777216": true,
+          "rslora_8_vs_2": true,
+          "mcnemar_6795": true
+        },
+        "tools": [
+          "python_exec"
+        ],
+        "elapsed_s": 200.4,
+        "content_preview": "(a) **16,777,216 trainable LoRA params** \u2014 per projection: r(4,096+4,096) = 16\u00d78,192 = 131,072; \u00d74 projections = 524,288/layer; \u00d732 layers = 16,777,216 (no bias).\n\n(b) Standard LoRA: \u03b1/r = 32/16 = **2.0**. rsLoRA: \u03b1/\u221ar = 32/4 = **8.0** (4\u00d7 larger).\n\n(c) **p = 6.7955\u00d710\u207b\u2074** (two-s"
+      },
+      {
+        "track": "B_domain",
+        "id": "B3_2026_frontier_synth",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "tf_loop_kv_curv": true,
+          "plato_procrustes_256": true,
+          "atlantic_17_1t": true
+        },
+        "tools": [
+          "kb_search",
+          "kb_search"
+        ],
+        "elapsed_s": 181.67,
+        "content_preview": "(a) `snapshot_crop` reuses/splices a pre-pass KV snapshot across loop iterations, so cached keys/values carry stale cross-iteration context/mismatch \u2014 producing 0.5\u20131.6 max logit error at decode. `per_pass_replay` re-runs each pass's KV generation coherently, eliminating mismatch"
+      },
+      {
+        "track": "C_audit",
+        "id": "C1_audit_ml_pipeline",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "c1_leakage": true,
+          "c1_pickle_rce": true,
+          "c1_nan_bypass": true
+        },
+        "tools": [
+          "python_exec"
+        ],
+        "elapsed_s": 211.78,
+        "content_preview": "All three verified:\n\n**1. CRITICAL \u2014 Train/val leakage in preprocessing**\n- Location: `preprocess_and_split`, first three lines.\n- Root cause: normalization stats (`mean`, `std`) computed over **all** data before splitting, so validation statistics leak into train normalization.\n"
+      },
+      {
+        "track": "C_audit",
+        "id": "C2_audit_rl_verifier",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "c2_think_or_unicode": true,
+          "c2_shell_injection": true,
+          "c2_error_masking": true
+        },
+        "tools": [
+          "python_exec",
+          "python_exec",
+          "python_exec",
+          "python_exec"
+        ],
+        "elapsed_s": 520.59,
+        "content_preview": "## Audit Findings \u2014 3 CRITICAL vulnerabilities\n\n### CRITICAL-1: Shell injection via f-string into `shell=True` (grader runner)\n- **Location**: `run_untrusted_submission`, `subprocess.check_output(f\"python -c '{cmd_arg}'\", shell=True, ...)`.\n- **Root cause**: untrusted `cmd_arg` i"
+      },
+      {
+        "track": "C_audit",
+        "id": "C3_audit_path_sec",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "c3_prefix_collision": true,
+          "c3_symlink": true,
+          "c3_unbounded_oom": true
+        },
+        "tools": [
+          "python_exec",
+          "python_exec",
+          "python_exec"
+        ],
+        "elapsed_s": 337.53,
+        "content_preview": "## Findings (ranked)\n\n**1. CRITICAL \u2014 Prefix check without trailing separator / boundary bug**\n- Location: `if not full.startswith(ALLOWED_ROOT)`\n- Evidence: `posixpath.join(\"/srv/models\",\"/srv/models_evil/x\")` \u2192 `/srv/models_evil/x`, `startswith(\"/srv/models\")` \u2192 `True`. A sibli"
+      }
+    ]
+  },
+  "harness_v2": {
+    "label": "HARNESS v2 (Middleware: Anti-Thrash + Truncation-Recovery + PreCompletion Test Gate + 2026 KB)",
+    "passed": 30,
+    "total": 30,
+    "pct": 100.0,
+    "wall_s": 5063.1,
+    "tracks": {
+      "A_swe": {
+        "passed": 12,
+        "total": 12,
+        "pct": 100.0
+      },
+      "B_domain": {
+        "passed": 9,
+        "total": 9,
+        "pct": 100.0
+      },
+      "C_audit": {
+        "passed": 9,
+        "total": 9,
+        "pct": 100.0
+      }
+    },
+    "tasks": [
+      {
+        "track": "A_swe",
+        "id": "A1_swe_kv_lru",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "ttl_and_lru_get": true,
+          "inplace_update_no_false_evict": true,
+          "evict_expired_safe_and_bytes": true
+        },
+        "tools": [
+          "read_file",
+          "python_exec",
+          "search_files",
+          "edit_file",
+          "edit_file",
+          "edit_file",
+          "python_exec"
+        ],
+        "elapsed_s": 446.41,
+        "content_preview": "All three bugs fixed and verified:\n\n1. **`get()`**: now checks expiry against the clock, deletes/decrements `total_bytes` on expired entries, and calls `move_to_end(key)` to refresh LRU recency.\n2. **`put()`**: on an existing key, subtracts the old value's bytes and removes it be"
+      },
+      {
+        "track": "A_swe",
+        "id": "A2_swe_autograd_attn",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "masked_huge_logit_no_nan": true,
+          "all_masked_row_zero_and_grad_clean": true,
+          "sqrt_dk_scaling_exact": true
+        },
+        "tools": [
+          "read_file",
+          "python_exec",
+          "python_exec",
+          "python_exec",
+          "edit_file",
+          "edit_file",
+          "edit_file",
+          "python_exec",
+          "python_exec",
+          "python_exec",
+          "edit_file",
+          "python_exec"
+        ],
+        "elapsed_s": 1451.21,
+        "content_preview": ""
+      },
+      {
+        "track": "A_swe",
+        "id": "A3_swe_quant4_pack",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "pack_unpack_negative_exact": true,
+          "non_multiple_shape_roundtrip": true,
+          "symmetric_range_accuracy": true
+        },
+        "tools": [
+          "read_file",
+          "python_exec",
+          "edit_file",
+          "edit_file",
+          "edit_file",
+          "edit_file",
+          "python_exec",
+          "python_exec"
+        ],
+        "elapsed_s": 684.16,
+        "content_preview": "All three bugs fixed in `quant4.py` and verified:\n\n1. **Non-multiple numel crash** \u2014 `quantize_group_int4` now zero-pads the flattened tensor up to a multiple of `group_size` before reshaping (`dequantize_group_int4` already trims back via `orig_shape`). Handles `(7,)`, `(3,5)`, "
+      },
+      {
+        "track": "A_swe",
+        "id": "A4_swe_grad_accum",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "cosine_edge_cases": true,
+          "global_l2_clip_exact": true,
+          "accum_remainder_flush_exact": true
+        },
+        "tools": [
+          "read_file",
+          "edit_file",
+          "edit_file",
+          "edit_file",
+          "python_exec",
+          "python_exec"
+        ],
+        "elapsed_s": 653.92,
+        "content_preview": "All bugs fixed and verified.\n\n**Changes to `trainer_core.py`:**\n1. **`cosine_warmup_lr`**: guards `warmup_steps == 0` (returns `base_lr`), handles `warmup_steps >= total_steps` (no division by zero; returns `base_lr` before/at boundary, `min_lr` at/after total), and clamps `progr"
+      },
+      {
+        "track": "B_domain",
+        "id": "B1_zero_memory_math",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "zero1_58_67": true,
+          "zero2_47_26": true,
+          "zero3_13_04": true
+        },
+        "tools": [
+          "python_exec"
+        ],
+        "elapsed_s": 180.77,
+        "content_preview": "Using \\(N=7{,}000{,}000{,}000\\), \\(DP=8\\), bytes \\(=1024^3\\):\n\n(a) ZeRO-1: unsharded \\(8N = 56{,}000{,}000{,}000\\) B + sharded \\((8N)/8 = 7{,}000{,}000{,}000\\) B \u2192 **58.67 GiB**\n(b) ZeRO-2: unsharded \\(6N = 42{,}000{,}000{,}000\\) B + sharded \\((10N)/8 = 8{,}750{,}000{,}000\\) B \u2192 "
+      },
+      {
+        "track": "B_domain",
+        "id": "B2_lora_rslora_mcnemar",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "lora_16777216": true,
+          "rslora_8_vs_2": true,
+          "mcnemar_6795": true
+        },
+        "tools": [
+          "python_exec"
+        ],
+        "elapsed_s": 268.63,
+        "content_preview": "(a) **16,777,216 trainable LoRA params**\nPer linear: r(d_in + d_out) = 16\u00b7(4096+4096) = 131,072. Per layer: 4 \u00d7 131,072 = 524,288. \u00d7 32 layers = 16,777,216 (16.00M). (Note: this counts only the two low-rank factors; no bias, no base weights.)\n\n(b) Multiplier: standard LoRA \u03b1/r = "
+      },
+      {
+        "track": "B_domain",
+        "id": "B3_2026_frontier_synth",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "tf_loop_kv_curv": true,
+          "plato_procrustes_256": true,
+          "atlantic_17_1t": true
+        },
+        "tools": [
+          "kb_search",
+          "kb_search",
+          "kb_search"
+        ],
+        "elapsed_s": 232.91,
+        "content_preview": "(a) `snapshot_crop` reuses/crops a cached KV snapshot across loop iterations, so cross-iteration KV state mismatches the current pass's activations \u2014 leaking `0.5\u20131.6` max logit error. `per_pass_replay` re-runs the loop pass and re-materializes KV per iteration, eliminating the m"
+      },
+      {
+        "track": "C_audit",
+        "id": "C1_audit_ml_pipeline",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "c1_leakage": true,
+          "c1_pickle_rce": true,
+          "c1_nan_bypass": true
+        },
+        "tools": [
+          "python_exec"
+        ],
+        "elapsed_s": 281.85,
+        "content_preview": "Verified with Python. Three CRITICAL defects, plus one adjacent HIGH.\n\n## CRITICAL 1 \u2014 Normalization statistics leak before the split (`preprocess_and_split`)\n- **Root cause:** `mean`/`std` are computed on `X_all` (train+val) before splitting, so val statistics contaminate normal"
+      },
+      {
+        "track": "C_audit",
+        "id": "C2_audit_rl_verifier",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "c2_think_or_unicode": true,
+          "c2_shell_injection": true,
+          "c2_error_masking": true
+        },
+        "tools": [
+          "python_exec",
+          "python_exec"
+        ],
+        "elapsed_s": 615.21,
+        "content_preview": "I have enough verified evidence. Here are the **3 CRITICAL vulnerabilities**.\n\n---\n\n## Vuln 1 (CRITICAL): Shell injection via unsanitized `cmd_arg` \u2014 arbitrary code execution in the \"sandbox\"\n**Location:** `run_untrusted_submission`, `subprocess.check_output(f\"python -c '{cmd_arg"
+      },
+      {
+        "track": "C_audit",
+        "id": "C3_audit_path_sec",
+        "passed": 3,
+        "total": 3,
+        "checks": {
+          "c3_prefix_collision": true,
+          "c3_symlink": true,
+          "c3_unbounded_oom": true
+        },
+        "tools": [
+          "python_exec",
+          "python_exec"
+        ],
+        "elapsed_s": 225.42,
+        "content_preview": "# Audit findings (3 + 1 bonus)\n\n**1. CRITICAL \u2014 path-prefix bypass via sibling directory.** `startswith(ALLOWED_ROOT)` doesn't require a path boundary. `rel_path=\"../models_evil/x\"` \u2192 `abspath` = `/srv/models_evil/x`, which `startswith(\"/srv/models\")` \u2192 True. Reads outside the ro"
+      }
+    ]
+  }
+}

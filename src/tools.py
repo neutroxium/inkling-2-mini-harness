@@ -1,0 +1,477 @@
+"""Minimal high-leverage toolset for ML/AI engineering and Systems Auditing."""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from rag_kb import BM25KnowledgeBase
+
+MAX_TOOL_OUTPUT = 6000
+
+
+def _clip(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head - 80
+    return f"{text[:head]}\n\n... [truncated {len(text) - limit} chars] ...\n\n{text[-tail:]}"
+
+
+class AuditToolkit:
+    def __init__(
+        self,
+        workspace_root: Path,
+        kb: BM25KnowledgeBase,
+        python_exe: Optional[str] = None,
+        allow_network: bool = True,
+    ):
+        self.workspace_root = Path(workspace_root).resolve()
+        self.audit_roots: List[Path] = [self.workspace_root]
+        self.kb = kb
+        self.python_exe = str(Path(python_exe).resolve()) if (python_exe and Path(python_exe).exists()) else sys.executable
+        self.allow_network = allow_network
+        self.scratchpad: Dict[str, str] = {}
+
+    def add_audit_root(self, path: Path) -> Path:
+        p = Path(path).resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"Audit root does not exist: {p}")
+        if p not in self.audit_roots:
+            self.audit_roots.append(p)
+        return p
+
+    def _resolve_allowed_path(self, raw_path: str) -> Path:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = (self.audit_roots[-1] / p).resolve()
+        else:
+            p = p.resolve()
+        for root in self.audit_roots:
+            try:
+                p.relative_to(root)
+                return p
+            except ValueError:
+                continue
+        roots_str = ", ".join(str(r) for r in self.audit_roots)
+        raise PermissionError(f"Path '{p}' is outside allowed audit roots: [{roots_str}]. Use /audit <dir> to add it.")
+
+    def tool_schemas(self) -> List[Dict[str, Any]]:
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "python_exec",
+                    "description": (
+                        "Execute Python code (with numpy, torch, sympy, scipy, math available) in a fresh subprocess. "
+                        "Use this to verify ALL math, Roofline/VRAM/FLOP formulas, tensor shapes, statistical CIs, "
+                        "SymPy proofs, and code snippets before stating numbers."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": {"type": "string", "description": "Python code to run. Print final results."},
+                            "timeout_s": {"type": "integer", "description": "Timeout in seconds (default 20, max 60)."},
+                        },
+                        "required": ["code"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "kb_search",
+                    "description": (
+                        "Search the local 2025-2026 Frontier ML/AI & Systems Auditing knowledge base "
+                        "(and any user-loaded docs) via BM25."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search keywords or technical terms."},
+                            "top_k": {"type": "integer", "description": "Number of chunks to return (default 3, max 6)."},
+                        },
+                        "required": ["query"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a line-numbered slice of a file inside the allowed audit directories.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Relative or absolute path within audit roots."},
+                            "start_line": {"type": "integer", "description": "1-based start line (default 1)."},
+                            "end_line": {"type": "integer", "description": "1-based inclusive end line (default start+120)."},
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "description": (
+                        "Surgically replace an exact substring in a file inside allowed audit/workspace roots. "
+                        "For Python files, automatically runs an AST syntax check sensor and reports any SyntaxError immediately."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Relative or absolute path within allowed roots."},
+                            "old_text": {"type": "string", "description": "Exact existing text to replace (must match uniquely)."},
+                            "new_text": {"type": "string", "description": "Replacement text."},
+                        },
+                        "required": ["path", "old_text", "new_text"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "search_files",
+                    "description": (
+                        "Search for a regex/text pattern or list files inside the allowed audit directories "
+                        "(skips .git, .venv, __pycache__, build)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {"type": "string", "description": "Regex pattern to grep for (omit to list files)."},
+                            "directory": {"type": "string", "description": "Optional subdir to scope search (default active audit root)."},
+                            "max_matches": {"type": "integer", "description": "Max matches to return (default 40)."},
+                        },
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "scratchpad",
+                    "description": (
+                        "Store or retrieve structured audit notes/findings so multi-step reasoning stays clean "
+                        "without repeating failed hypotheses."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": ["set", "get", "list"]},
+                            "key": {"type": "string", "description": "Note key (e.g. 'findings', 'vram_math')."},
+                            "value": {"type": "string", "description": "Content to store (for action='set')."},
+                        },
+                        "required": ["action"],
+                    },
+                },
+            },
+        ]
+        if self.allow_network:
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "arxiv_search",
+                        "description": (
+                            "Query live arXiv API for recent 2025-2026 ML/AI papers by keyword or arXiv ID "
+                            "(returns title, date, authors, arXiv ID, and abstract)."
+                        ),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "description": "Search query or arXiv ID like '2605.23872'."},
+                                "max_results": {"type": "integer", "description": "Max papers (default 4, max 8)."},
+                            },
+                            "required": ["query"],
+                        },
+                    },
+                }
+            )
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "web_fetch",
+                        "description": "Fetch plain text from a public https:// URL (docs, papers, READMEs, CVEs).",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "url": {"type": "string", "description": "Public http(s) URL to fetch."},
+                            },
+                            "required": ["url"],
+                        },
+                    },
+                }
+            )
+        return tools
+
+    def execute(self, name: str, raw_args: str | Dict[str, Any]) -> str:
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError as exc:
+                return f"ERROR: invalid JSON arguments for {name}: {exc}"
+        else:
+            args = raw_args or {}
+
+        try:
+            if name == "python_exec":
+                return self._python_exec(args.get("code", ""), int(args.get("timeout_s", 20)))
+            elif name == "kb_search":
+                return self._kb_search(args.get("query", ""), int(args.get("top_k", 3)))
+            elif name == "read_file":
+                return self._read_file(
+                    args.get("path", ""),
+                    int(args.get("start_line", 1)),
+                    args.get("end_line"),
+                )
+            elif name == "edit_file":
+                return self._edit_file(
+                    args.get("path", ""),
+                    args.get("old_text", ""),
+                    args.get("new_text", ""),
+                )
+            elif name == "search_files":
+                return self._search_files(
+                    args.get("pattern"),
+                    args.get("directory"),
+                    int(args.get("max_matches", 40)),
+                )
+            elif name == "scratchpad":
+                return self._scratchpad(args.get("action", "list"), args.get("key", ""), args.get("value", ""))
+            elif name == "arxiv_search" and self.allow_network:
+                return self._arxiv_search(args.get("query", ""), int(args.get("max_results", 4)))
+            elif name == "web_fetch" and self.allow_network:
+                return self._web_fetch(args.get("url", ""))
+            return f"ERROR: unknown or disabled tool '{name}'"
+        except Exception as exc:
+            return f"ERROR ({name}): {type(exc).__name__}: {exc}"
+
+    def _python_exec(self, code: str, timeout_s: int = 20) -> str:
+        if not code.strip():
+            return "ERROR: empty code"
+        timeout_s = max(1, min(timeout_s, 60))
+        # Host-protection guard via Python sys.addaudithook:
+        # - Blocks subprocess/os.system/winreg/socket network exfil from python_exec
+        # - Blocks file writes/deletes/renames outside temp dir & active audit root
+        # - Strips secrets/tokens from subprocess environment
+        allowed_write_roots = [str(self.audit_roots[-1].resolve()).lower()]
+        wrapper = (
+            "import ast, os, sys\n"
+            "ALLOWED_WRITES = [os.path.realpath(p).lower() for p in sys.argv[2].split('|') if p]\n"
+            "BLOCKED_EVENTS = {'subprocess.Popen', 'os.system', 'os.spawn', 'os.posix_spawn', "
+            "'socket.connect', 'socket.bind', 'winreg.SetValue', 'winreg.DeleteKey', 'winreg.DeleteValue', "
+            "'winreg.CreateKey', 'shutil.rmtree'}\n"
+            "def _is_allowed_write(path):\n"
+            "    try:\n"
+            "        rp = os.path.realpath(os.fsdecode(path)).lower()\n"
+            "    except Exception:\n"
+            "        return False\n"
+            "    return any(rp == r or rp.startswith(r + os.sep) for r in ALLOWED_WRITES)\n"
+            "def _guard(event, args):\n"
+            "    if event in BLOCKED_EVENTS:\n"
+            "        raise PermissionError(f'Host-guard blocked {event} inside python_exec')\n"
+            "    if event == 'open' and len(args) >= 2:\n"
+            "        mode = str(args[1] or 'r')\n"
+            "        if any(c in mode for c in ('w', 'a', 'x', '+')) and not _is_allowed_write(args[0]):\n"
+            "            raise PermissionError(f'Host-guard blocked write outside sandbox: {args[0]}')\n"
+            "    elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod'):\n"
+            "        for a in args[:2]:\n"
+            "            if isinstance(a, (str, bytes, os.PathLike)) and not _is_allowed_write(a):\n"
+            "                raise PermissionError(f'Host-guard blocked {event} outside sandbox: {a}')\n"
+            "src = open(sys.argv[1], 'r', encoding='utf-8').read()\n"
+            "tree = ast.parse(src, filename='<python_exec>', mode='exec')\n"
+            "sys.addaudithook(_guard)\n"
+            "ns = {'__name__': '__main__'}\n"
+            "if tree.body and isinstance(tree.body[-1], ast.Expr):\n"
+            "    last_expr = ast.Expression(tree.body.pop().value)\n"
+            "    exec(compile(tree, '<python_exec>', 'exec'), ns)\n"
+            "    val = eval(compile(last_expr, '<python_exec>', 'eval'), ns)\n"
+            "    if val is not None:\n"
+            "        print(repr(val))\n"
+            "else:\n"
+            "    exec(compile(tree, '<python_exec>', 'exec'), ns)\n"
+        )
+        safe_env = {
+            k: v for k, v in os.environ.items()
+            if not any(tok in k.upper() for tok in ("KEY", "TOKEN", "SECRET", "PASS", "AUTH", "T3_ACP"))
+        }
+        safe_env["PYTHONIOENCODING"] = "utf-8"
+        with tempfile.TemporaryDirectory(prefix="ml_harness_py_") as td:
+            code_file = Path(td) / "snippet.py"
+            code_file.write_text(code, encoding="utf-8")
+            write_roots_arg = "|".join(allowed_write_roots + [str(Path(td).resolve()).lower()])
+            try:
+                proc = subprocess.run(
+                    [self.python_exe, "-I", "-c", wrapper, str(code_file), write_roots_arg],
+                    cwd=str(self.audit_roots[-1]),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                    env=safe_env,
+                )
+            except subprocess.TimeoutExpired:
+                return f"ERROR: python_exec timed out after {timeout_s}s"
+        out = proc.stdout.strip()
+        err = proc.stderr.strip()
+        parts = [f"exit_code={proc.returncode}"]
+        if out:
+            parts.append(f"STDOUT:\n{out}")
+        if err:
+            parts.append(f"STDERR:\n{err}")
+        if not out and not err:
+            parts.append("(no output)")
+        return _clip("\n".join(parts))
+
+    def _kb_search(self, query: str, top_k: int = 3) -> str:
+        top_k = max(1, min(top_k, 6))
+        hits = self.kb.search(query, top_k=top_k, min_score=0.2)
+        if not hits:
+            return "No matching KB chunks found."
+        return _clip(self.kb.format_hits(hits, max_chars=4500))
+
+    def _read_file(self, raw_path: str, start_line: int = 1, end_line: Optional[int] = None) -> str:
+        p = self._resolve_allowed_path(raw_path)
+        if not p.is_file():
+            return f"ERROR: not a file: {p}"
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        start = max(1, start_line)
+        end = min(len(lines), end_line if end_line is not None else start + 120)
+        numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
+        header = f"FILE: {p} (lines {start}-{end} of {len(lines)})"
+        return _clip(header + "\n" + "\n".join(numbered))
+
+    def _edit_file(self, raw_path: str, old_text: str, new_text: str) -> str:
+        import ast
+
+        p = self._resolve_allowed_path(raw_path)
+        if not p.is_file():
+            return f"ERROR: not a file: {p}"
+        if not old_text:
+            return "ERROR: old_text must be non-empty"
+        content = p.read_text(encoding="utf-8", errors="replace")
+        count = content.count(old_text)
+        if count == 0:
+            return f"ERROR: old_text not found in {p}. Re-read the exact lines with read_file."
+        if count > 1:
+            return f"ERROR: old_text matched {count} times in {p}; include more surrounding context to make it unique."
+        updated = content.replace(old_text, new_text, 1)
+        p.write_text(updated, encoding="utf-8")
+        msg = f"OK: edited {p} ({len(content)} -> {len(updated)} chars)."
+        if p.suffix.lower() == ".py":
+            try:
+                ast.parse(updated, filename=str(p))
+                msg += " [syntax_sensor: PASS]"
+            except SyntaxError as exc:
+                msg += f" [syntax_sensor: FAIL line {exc.lineno}: {exc.msg}]"
+        return msg
+
+    def _search_files(self, pattern: Optional[str], directory: Optional[str], max_matches: int = 40) -> str:
+        base = self._resolve_allowed_path(directory) if directory else self.audit_roots[-1]
+        skip_dirs = {".git", ".venv", "__pycache__", "node_modules", "build", ".cache"}
+        max_matches = max(1, min(max_matches, 100))
+
+        if not pattern:
+            found = []
+            for root, dirs, files in os.walk(base):
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+                for fn in sorted(files):
+                    rel = os.path.relpath(os.path.join(root, fn), base)
+                    found.append(rel)
+                    if len(found) >= max_matches:
+                        return _clip(f"FILES under {base} (capped at {max_matches}):\n" + "\n".join(found))
+            return _clip(f"FILES under {base} ({len(found)}):\n" + "\n".join(found))
+
+        rx = re.compile(pattern, re.IGNORECASE)
+        matches = []
+        for root, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+            for fn in sorted(files):
+                fp = Path(root) / fn
+                if fp.stat().st_size > 1_000_000:
+                    continue
+                try:
+                    text = fp.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                for idx, line in enumerate(text.splitlines(), 1):
+                    if rx.search(line):
+                        rel = os.path.relpath(fp, base)
+                        matches.append(f"{rel}:{idx}: {line.strip()[:160]}")
+                        if len(matches) >= max_matches:
+                            return _clip("\n".join(matches) + f"\n... (capped at {max_matches} matches)")
+        return _clip("\n".join(matches)) if matches else f"No matches for /{pattern}/ under {base}"
+
+    def _scratchpad(self, action: str, key: str, value: str) -> str:
+        if action == "set":
+            if not key:
+                return "ERROR: key required"
+            self.scratchpad[key] = value
+            return f"Saved scratchpad['{key}'] ({len(value)} chars)."
+        elif action == "get":
+            return self.scratchpad.get(key, f"(no entry for '{key}')")
+        else:
+            if not self.scratchpad:
+                return "(scratchpad empty)"
+            return "\n".join(f"- {k}: {v[:200]}" for k, v in self.scratchpad.items())
+
+    def _arxiv_search(self, query: str, max_results: int = 4) -> str:
+        q = query.strip()
+        if not q:
+            return "ERROR: empty query"
+        max_results = max(1, min(max_results, 8))
+        # Direct arXiv ID detection
+        if re.fullmatch(r"\d{4}\.\d{4,5}(v\d+)?", q):
+            url = f"https://export.arxiv.org/api/query?id_list={urllib.parse.quote(q)}"
+        else:
+            enc = urllib.parse.quote(q)
+            url = (
+                f"https://export.arxiv.org/api/query?search_query=all:{enc}"
+                f"&start=0&max_results={max_results}&sortBy=submittedDate&sortOrder=descending"
+            )
+        req = urllib.request.Request(url, headers={"User-Agent": "ml-audit-harness/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            xml_bytes = r.read()
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        root = ET.fromstring(xml_bytes)
+        entries = root.findall("a:entry", ns)
+        if not entries:
+            return f"No arXiv results for '{q}'."
+        blocks = []
+        for e in entries[:max_results]:
+            title = " ".join((e.findtext("a:title", "", ns) or "").split())
+            pub = (e.findtext("a:published", "", ns) or "")[:10]
+            aid = (e.findtext("a:id", "", ns) or "").split("/")[-1]
+            authors = [a.findtext("a:name", "", ns) for a in e.findall("a:author", ns)[:4]]
+            summary = " ".join((e.findtext("a:summary", "", ns) or "").split())[:600]
+            blocks.append(f"[{aid}] ({pub}) {title}\nAuthors: {', '.join(authors)}\nAbstract: {summary}")
+        return _clip("\n\n".join(blocks))
+
+    def _web_fetch(self, url: str) -> str:
+        u = url.strip()
+        parsed = urllib.parse.urlparse(u)
+        if parsed.scheme not in ("http", "https"):
+            return "ERROR: only http/https URLs allowed"
+        host = (parsed.hostname or "").lower()
+        if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.startswith("169.254."):
+            return "ERROR: loopback/metadata addresses blocked"
+        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 ml-audit-harness/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read(250_000).decode("utf-8", errors="replace")
+        cleaned = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", raw, flags=re.S | re.I)
+        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        cleaned = html.unescape(cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        return _clip(cleaned, limit=4500)

@@ -1,0 +1,15 @@
+# Binaries, model weights, and environments
+*.gguf
+*.bin
+*.pt
+*.safetensors
+*.exe
+*.dll
+*.so
+*.dylib
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+logs/
+*.jsonl
