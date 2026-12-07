@@ -8,7 +8,8 @@ Zero-CU, pure-NumPy weight-space toolchain:
 3. Operators:
    - `profile`: compute per-layer and per-expert norms and concatenated output-space SVD
    - `verify`: verify bit-exact tensor round trip and cross-layer output-space cosine
-   - `slice`: compile Attn-only, MLP/MoE-only, layer-range, or depth-tapered (`--taper-sigma`) sub-adapters
+   - `slice`: compile Attn-only, MLP/MoE-only, layer-range, depth-tapered (`--taper-sigma`),
+     or top-K highest-norm MoE expert (`--top-k-experts`) sub-adapters
    - `compose`: combine two GGUF LoRA adapters by projecting the second adapter's output basis
      onto the orthogonal complement (I - Q_1 Q_1^T) of the first adapter's output basis.
 """
@@ -60,19 +61,51 @@ def _wstr(buf: bytearray, s: str) -> None:
     buf.extend(b)
 
 
+def _wval(buf: bytearray, v: Any) -> int:
+    """Return GGUF type code and append encoded payload (without type tag)."""
+    if isinstance(v, str):
+        _wstr(buf, v)
+        return 8
+    if isinstance(v, bool):
+        buf.extend(struct.pack("<?", v))
+        return 7
+    if isinstance(v, int):
+        if -2147483648 <= v <= 2147483647:
+            buf.extend(struct.pack("<i", v))
+            return 5
+        if 0 <= v < (1 << 64):
+            buf.extend(struct.pack("<Q", v))
+            return 10
+        buf.extend(struct.pack("<q", v))
+        return 11
+    if isinstance(v, float):
+        buf.extend(struct.pack("<f", v))
+        return 6
+    raise TypeError(f"Unsupported GGUF KV scalar type: {type(v)}")
+
+
 def _wkv(buf: bytearray, k: str, v: Any) -> None:
     _wstr(buf, k)
-    if isinstance(v, str):
-        buf.extend(struct.pack("<I", 8))
-        _wstr(buf, v)
-    elif isinstance(v, bool):
-        buf.extend(struct.pack("<I?", 7, v))
-    elif isinstance(v, int):
-        buf.extend(struct.pack("<Ii", 5, v))
-    elif isinstance(v, float):
-        buf.extend(struct.pack("<If", 6, v))
-    else:
-        raise TypeError(f"Unsupported KV value type for {k}: {type(v)}")
+    if isinstance(v, (list, tuple)):
+        buf.extend(struct.pack("<I", 9))
+        if not v:
+            buf.extend(struct.pack("<IQ", 8, 0))
+            return
+        first_payload = bytearray()
+        et = _wval(first_payload, v[0])
+        buf.extend(struct.pack("<IQ", et, len(v)))
+        buf.extend(first_payload)
+        for item in v[1:]:
+            item_payload = bytearray()
+            item_t = _wval(item_payload, item)
+            if item_t != et:
+                raise TypeError(f"Mixed GGUF array element types for {k}: {et} vs {item_t}")
+            buf.extend(item_payload)
+        return
+    payload = bytearray()
+    t = _wval(payload, v)
+    buf.extend(struct.pack("<I", t))
+    buf.extend(payload)
 
 
 def load_gguf_lora(path: Path) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
@@ -115,6 +148,7 @@ def load_gguf_lora(path: Path) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
 
 def write_gguf_lora(path: Path, kvs: Dict[str, Any], tensors: Dict[str, np.ndarray], align: int = 32) -> Path:
     """Write a valid GGUF v3 F32 LoRA adapter loadable directly by llama-server."""
+    align = int(kvs.get("general.alignment", align))
     names = sorted(tensors.keys())
     kv_items = list(kvs.items())
 
@@ -226,8 +260,9 @@ def compile_surgical_slice(
     min_layer: int = 0,
     max_layer: int = 999,
     taper_sigma: float = 0.0,
+    top_k_experts: int = 0,
 ) -> Dict[str, Any]:
-    """Compile a surgical WSP sub-adapter (e.g. pristine-attention MLP-only abliteration)."""
+    """Compile a surgical WSP sub-adapter (mlp_only / attn_only / tapered / top-k MoE experts)."""
     kvs, tensors = load_gguf_lora(src_path)
     targets = sorted({k.rsplit(".lora_", 1)[0] for k in tensors})
     out_tensors: Dict[str, np.ndarray] = {}
@@ -245,6 +280,8 @@ def compile_surgical_slice(
         kept_layers.append(blk)
 
     mid = float(np.mean(kept_layers)) if kept_layers else 14.0
+    total_exp_slots = 0
+    kept_exp_slots = 0
     for t in targets:
         blk = parse_block_id(t)
         if blk < min_layer or blk > max_layer:
@@ -257,8 +294,21 @@ def compile_surgical_slice(
         w = 1.0
         if taper_sigma > 0:
             w = float(np.exp(-0.5 * ((blk - mid) / taper_sigma) ** 2))
-        out_tensors[t + ".lora_a"] = (tensors[t + ".lora_a"] * w).astype(np.float32)
-        out_tensors[t + ".lora_b"] = tensors[t + ".lora_b"].astype(np.float32)
+        a = (tensors[t + ".lora_a"] * w).astype(np.float32, copy=True)
+        b = tensors[t + ".lora_b"].astype(np.float32, copy=True)
+        if top_k_experts > 0 and a.ndim == 3:
+            n_exp = a.shape[0]
+            k = min(top_k_experts, n_exp)
+            norms = np.linalg.norm(a.astype(np.float64), axis=(1, 2)) * np.linalg.norm(b.astype(np.float64), axis=(1, 2))
+            keep_idx = np.argsort(norms)[::-1][:k]
+            mask = np.zeros(n_exp, dtype=bool)
+            mask[keep_idx] = True
+            a[~mask] = 0.0
+            b[~mask] = 0.0
+            total_exp_slots += n_exp
+            kept_exp_slots += k
+        out_tensors[t + ".lora_a"] = a
+        out_tensors[t + ".lora_b"] = b
 
     write_gguf_lora(out_path, kvs, out_tensors)
     return {
@@ -268,6 +318,9 @@ def compile_surgical_slice(
         "n_targets": len(out_tensors) // 2,
         "layers_kept": sorted(set(kept_layers)),
         "taper_sigma": taper_sigma,
+        "top_k_experts": top_k_experts,
+        "kept_expert_slots": kept_exp_slots,
+        "total_expert_slots": total_exp_slots,
     }
 
 
@@ -330,18 +383,22 @@ def verify_adapter(lora_path: Path) -> Dict[str, Any]:
             diff = float(np.max(np.abs(arr.astype(np.float64) - rt_tensors[name].astype(np.float64))))
             max_abs_err = max(max_abs_err, diff)
 
-    # Cross-layer output-space cosine alignment across all .lora_b vectors
+    # Cross-layer output-space cosine alignment across ALL .lora_b vectors (including all MoE experts)
     vecs = []
     for k, arr in sorted(tensors.items()):
         if not k.endswith(".lora_b"):
             continue
         if arr.ndim == 2:
             v = arr[:, 0].astype(np.float64)
+            n = float(np.linalg.norm(v))
+            if n > 0:
+                vecs.append(v / n)
         else:
-            v = arr[0, :, 0].astype(np.float64)
-        n = float(np.linalg.norm(v))
-        if n > 0:
-            vecs.append(v / n)
+            for e in range(arr.shape[0]):
+                v = arr[e, :, 0].astype(np.float64)
+                n = float(np.linalg.norm(v))
+                if n > 0:
+                    vecs.append(v / n)
     min_abs_cos = 1.0
     if len(vecs) >= 2:
         ref = vecs[0]
@@ -366,13 +423,14 @@ def main():
     sv = sub.add_parser("verify", help="Verify bit-exact GGUF tensor round-trip and cross-layer |cos|")
     sv.add_argument("lora", type=Path)
 
-    ss = sub.add_parser("slice", help="Compile surgical WSP sub-adapter (mlp_only / attn_only / tapered)")
+    ss = sub.add_parser("slice", help="Compile surgical WSP sub-adapter (mlp_only / attn_only / tapered / top-k experts)")
     ss.add_argument("src", type=Path)
     ss.add_argument("out", type=Path)
     ss.add_argument("--kind", choices=["mlp_only", "attn_only", "all"], default="mlp_only")
     ss.add_argument("--min-layer", type=int, default=0)
     ss.add_argument("--max-layer", type=int, default=999)
     ss.add_argument("--taper-sigma", type=float, default=0.0)
+    ss.add_argument("--top-k-experts", type=int, default=0, help="Keep only top-K highest-norm MoE experts per layer (0=all)")
 
     sc = sub.add_parser("compose", help="Orthogonally compose two GGUF LoRA weight-space programs")
     sc.add_argument("base", type=Path)
@@ -386,7 +444,7 @@ def main():
     elif args.cmd == "verify":
         print(json.dumps(verify_adapter(args.lora), indent=2))
     elif args.cmd == "slice":
-        print(json.dumps(compile_surgical_slice(args.src, args.out, args.kind, args.min_layer, args.max_layer, args.taper_sigma), indent=2))
+        print(json.dumps(compile_surgical_slice(args.src, args.out, args.kind, args.min_layer, args.max_layer, args.taper_sigma, args.top_k_experts), indent=2))
     elif args.cmd == "compose":
         print(json.dumps(compose_orthogonal_loras(args.base, args.add, args.out, args.scale), indent=2))
 

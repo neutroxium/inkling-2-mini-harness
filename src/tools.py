@@ -265,9 +265,10 @@ class AuditToolkit:
         timeout_s = max(1, min(timeout_s, 60))
         # Best-effort audit-hook guard (NOT a security boundary; bypassable from inside the snippet;
         # run untrusted work in a VM/container):
-        # - Blocks common process-spawn, registry, TCP socket, and out-of-root write routes
+        # - Restricts writes to workspace_root + temp dir ONLY (added --audit-dir roots stay read-only)
+        # - Blocks common process-spawn, registry, TCP socket, and out-of-root write/delete routes
         # - Filters common credential environment variables while keeping PATH intact
-        allowed_write_roots = [str(self.audit_roots[-1].resolve()).lower()]
+        allowed_write_roots = [str(self.workspace_root.resolve()).lower()]
         wrapper = (
             "import ast, os, sys\n"
             "def _install_guard(roots_arg):\n"
@@ -276,7 +277,7 @@ class AuditToolkit:
             "getattr(os, 'O_CREAT', 0) | getattr(os, 'O_APPEND', 0) | getattr(os, 'O_TRUNC', 0))\n"
             "    blocked = frozenset({'subprocess.Popen', 'os.system', 'os.spawn', 'os.posix_spawn', 'os.exec', "
             "'os.startfile', '_winapi.CreateProcess', 'socket.connect', 'socket.bind', "
-            "'winreg.SetValue', 'winreg.DeleteKey', 'winreg.DeleteValue', 'winreg.CreateKey', 'shutil.rmtree'})\n"
+            "'winreg.SetValue', 'winreg.DeleteKey', 'winreg.DeleteValue', 'winreg.CreateKey'})\n"
             "    def _ok(path):\n"
             "        try:\n"
             "            rp = os.path.realpath(os.fsdecode(path)).lower()\n"
@@ -293,7 +294,7 @@ class AuditToolkit:
             "(mode is None and bool(flags & write_flags))\n"
             "            if is_write and not _ok(args[0]):\n"
             "                raise PermissionError(f'Audit-hook guard blocked write outside allowed root: {args[0]}')\n"
-            "        elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod', 'os.truncate', 'os.mkdir'):\n"
+            "        elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod', 'os.truncate', 'os.mkdir', 'shutil.rmtree'):\n"
             "            for a in args[:2]:\n"
             "                if isinstance(a, (str, bytes, os.PathLike)) and not _ok(a):\n"
             "                    raise PermissionError(f'Audit-hook guard blocked {event} outside allowed root: {a}')\n"
@@ -319,6 +320,7 @@ class AuditToolkit:
         safe_env = {k: v for k, v in os.environ.items() if not secret_re.search(k)}
         safe_env["PYTHONIOENCODING"] = "utf-8"
         with tempfile.TemporaryDirectory(prefix="ml_harness_py_") as td:
+            safe_env["TMP"] = safe_env["TEMP"] = safe_env["TMPDIR"] = str(Path(td).resolve())
             code_file = Path(td) / "snippet.py"
             code_file.write_text(code, encoding="utf-8")
             write_roots_arg = "|".join(allowed_write_roots + [str(Path(td).resolve()).lower()])
@@ -472,6 +474,8 @@ class AuditToolkit:
         import ipaddress
         import socket
 
+        cgnat_net = ipaddress.ip_network("100.64.0.0/10")
+
         def _is_blocked_host(hostname: str) -> bool:
             if not hostname:
                 return True
@@ -482,7 +486,15 @@ class AuditToolkit:
             for info in infos:
                 addr = info[4][0].split("%")[0]
                 ip = ipaddress.ip_address(addr)
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+                if (
+                    ip.is_private
+                    or ip.is_loopback
+                    or ip.is_link_local
+                    or ip.is_reserved
+                    or ip.is_multicast
+                    or ip.is_unspecified
+                    or (ip.version == 4 and ip in cgnat_net)
+                ):
                     return True
             return False
 

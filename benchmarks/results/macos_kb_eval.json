@@ -1,0 +1,1154 @@
+{
+  "benchmark": "macos_counter_surveillance_kb_retrieval",
+  "timestamp_utc": "2026-12-07T01:15:25Z",
+  "retriever": "BM25KnowledgeBase (src/rag_kb.py)",
+  "parameters": {
+    "top_k": 5,
+    "min_score": 0.8,
+    "k1": 1.5,
+    "b": 0.75
+  },
+  "corpus": {
+    "knowledge_dir": "src/knowledge",
+    "total_chunks": 61,
+    "chunks_by_source": {
+      "2026_frontier_ml_ai.md": 8,
+      "macos_kernel_detection_forensics.md": 41,
+      "math_and_scaling_reference.md": 5,
+      "ml_systems_auditing_playbook.md": 7
+    },
+    "index_build_ms": 4.8262
+  },
+  "summary": {
+    "num_queries": 20,
+    "recall_at_1": 1.0,
+    "recall_at_3": 1.0,
+    "recall_at_5": 1.0,
+    "mrr_at_5": 1.0,
+    "source_accuracy_at_1": 1.0,
+    "hits_at_1": 20,
+    "hits_at_3": 20,
+    "hits_at_5": 20,
+    "latency_ms": {
+      "mean": 0.4111,
+      "median": 0.4067,
+      "p95": 0.445,
+      "min": 0.3772,
+      "max": 0.4658,
+      "total": 8.2221
+    }
+  },
+  "per_domain": {
+    "xnu_hardware_integrity": {
+      "queries": 3,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "codesign_dyld": {
+      "queries": 3,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "esf_telemetry": {
+      "queries": 2,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "tcc_surveillance": {
+      "queries": 2,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "persistence_mitm": {
+      "queries": 3,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "signed_daemon_blindspots": {
+      "queries": 1,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "egress_network_monitoring": {
+      "queries": 2,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "below_os_boundaries": {
+      "queries": 1,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    },
+    "zeroclick_forensics_recovery": {
+      "queries": 3,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 1.0
+    }
+  },
+  "queries": [
+    {
+      "id": "Q01",
+      "domain": "xnu_hardware_integrity",
+      "query": "How does XNU separate Mach IPC, BSD POSIX auditing, and IOKit driver communication inside the kernel, and why are third-party drivers moved to DriverKit?",
+      "relevant_headings": [
+        "XNU Hybrid Kernel Layers (Mach, BSD, IOKit, libkern) (part 1)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.445,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "XNU Hybrid Kernel Layers (Mach, BSD, IOKit, libkern) (part 1)",
+          "score": 42.478,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "XNU Hybrid Kernel Layers (Mach, BSD, IOKit, libkern) (part 2)",
+          "score": 20.7946,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "macOS Kernel Internals, Endpoint Detection & Counter-Surveillance Forensics (Defensive Auditing Reference)",
+          "score": 7.5129,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Apple Silicon Hardware Security Mitigations (M1\u2013M4+ Architecture) (part 1)",
+          "score": 7.469,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "1. XNU Kernel Architecture & Hardware Security Boundaries",
+          "score": 7.3171,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q02",
+      "domain": "xnu_hardware_integrity",
+      "query": "How do SPTM, TXM, KTRR, and ARM64 Pointer Authentication Codes protect the Apple Silicon kernel from code patching and ROP hijacking?",
+      "relevant_headings": [
+        "Apple Silicon Hardware Security Mitigations (M1\u2013M4+ Architecture) (part 1)",
+        "Apple Silicon Hardware Security Mitigations (M1\u2013M4+ Architecture) (part 2)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4169,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Apple Silicon Hardware Security Mitigations (M1\u2013M4+ Architecture) (part 1)",
+          "score": 25.8051,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Apple Silicon Hardware Security Mitigations (M1\u2013M4+ Architecture) (part 2)",
+          "score": 22.0515,
+          "relevant": true
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "macOS Kernel Internals, Endpoint Detection & Counter-Surveillance Forensics (Defensive Auditing Reference)",
+          "score": 7.5305,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 6.5418,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)",
+          "score": 6.4953,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q03",
+      "domain": "xnu_hardware_integrity",
+      "query": "How do I verify System Integrity Protection and the APFS Signed System Volume Merkle seal on a Mac, and what flags indicate weakened protections?",
+      "relevant_headings": [
+        "System Integrity Protection (SIP), SSV, AMFI & Sandbox (part 1)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4045,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "System Integrity Protection (SIP), SSV, AMFI & Sandbox (part 1)",
+          "score": 35.0274,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 1)",
+          "score": 11.6132,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "System Integrity Protection (SIP), SSV, AMFI & Sandbox (part 2)",
+          "score": 11.1096,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "4. Exhaustive macOS Persistence Enumeration Checklist (part 1)",
+          "score": 9.1075,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 1)",
+          "score": 8.4851,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q04",
+      "domain": "codesign_dyld",
+      "query": "Which dangerous Mach-O code-signing entitlements allow dylib proxying, unsigned JIT memory, or debugger attachment on signed macOS apps?",
+      "relevant_headings": [
+        "Auditing Mach-O Signatures & Entitlements (part 1)",
+        "Auditing Mach-O Signatures & Entitlements (part 2)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4224,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Auditing Mach-O Signatures & Entitlements (part 1)",
+          "score": 17.2963,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Auditing Mach-O Signatures & Entitlements (part 2)",
+          "score": 16.5797,
+          "relevant": true
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "High-Value Zero-Click & Implant Forensic Artifacts (part 3)",
+          "score": 11.5964,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 1)",
+          "score": 10.41,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "System Integrity Protection (SIP), SSV, AMFI & Sandbox (part 1)",
+          "score": 10.3169,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q05",
+      "domain": "codesign_dyld",
+      "query": "What macOS CLI commands verify deep strict Mach-O code signatures, Team IDs, CDHashes, Gatekeeper assessment, and notarization tickets on an app bundle?",
+      "relevant_headings": [
+        "Auditing Mach-O Signatures & Entitlements (part 1)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.41,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Auditing Mach-O Signatures & Entitlements (part 1)",
+          "score": 34.9682,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "System Integrity Protection (SIP), SSV, AMFI & Sandbox (part 1)",
+          "score": 18.254,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "System Integrity Protection (SIP), SSV, AMFI & Sandbox (part 2)",
+          "score": 13.8788,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 1)",
+          "score": 13.4195,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Auditing Mach-O Signatures & Entitlements (part 2)",
+          "score": 12.2524,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q06",
+      "domain": "codesign_dyld",
+      "query": "How do I detect DYLD_INSERT_LIBRARIES environment injection, weak dylib hijacking, and argv[0] process masquerading or unlinked fileless execution?",
+      "relevant_headings": [
+        "Runtime Dyld, Electron & Process Injection Indicators"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4039,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Runtime Dyld, Electron & Process Injection Indicators",
+          "score": 32.6621,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 2)",
+          "score": 9.8926,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Auditing Mach-O Signatures & Entitlements (part 1)",
+          "score": 9.1504,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "ml_systems_auditing_playbook.md",
+          "heading": "1. Core Audit Discipline (Zero Sycophancy, Evidence First)",
+          "score": 6.0237,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Apple Silicon Hardware Security Mitigations (M1\u2013M4+ Architecture) (part 2)",
+          "score": 5.2216,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q07",
+      "domain": "esf_telemetry",
+      "query": "How do I stream live kernel-backed process execution, BTM persistence, and TCC modification events using Apple's built-in eslogger CLI?",
+      "relevant_headings": [
+        "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.3976,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)",
+          "score": 26.5899,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 1)",
+          "score": 13.7581,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 2)",
+          "score": 8.6545,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 2)",
+          "score": 8.4547,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Trusted Open-Source Defensive Auditing Tools for macOS (part 1)",
+          "score": 8.2708,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q08",
+      "domain": "esf_telemetry",
+      "query": "Which Endpoint Security Framework notify events detect task_for_pid memory dumping, runtime code-signature invalidation, and remote thread injection?",
+      "relevant_headings": [
+        "Endpoint Security Framework (`ESF`) & `eslogger` (part 2)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4008,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 2)",
+          "score": 28.4747,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)",
+          "score": 16.0692,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "2. Code Signing, Dyld Injection & Runtime Tampering Detection",
+          "score": 8.9948,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 1)",
+          "score": 7.6483,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Runtime Dyld, Electron & Process Injection Indicators",
+          "score": 6.6161,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q09",
+      "domain": "tcc_surveillance",
+      "query": "Where are the system and user TCC.db SQLite databases located on macOS, and how do I run a read-only SQLite audit query for allowed privacy grants?",
+      "relevant_headings": [
+        "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 1)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4658,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 1)",
+          "score": 27.4741,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 1)",
+          "score": 17.8932,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 16.2641,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "High-Value Zero-Click & Implant Forensic Artifacts (part 2)",
+          "score": 10.2528,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Unified Logging, OpenBSM, KnowledgeC, Biome & FSEvents (part 1)",
+          "score": 9.0609,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q10",
+      "domain": "tcc_surveillance",
+      "query": "Which high-risk kTCCService permissions enable silent screen capture or Full Disk Access, and what Unified Logging query checks historical camera and microphone activation?",
+      "relevant_headings": [
+        "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 2)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4139,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 2)",
+          "score": 24.2316,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 1)",
+          "score": 20.5731,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 2)",
+          "score": 17.7538,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 14.1949,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)",
+          "score": 12.0757,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q11",
+      "domain": "persistence_mitm",
+      "query": "What is the authoritative macOS 13+ command to dump all registered Background Task Management LaunchAgents, LaunchDaemons, Login Items, and SMAppService helpers?",
+      "relevant_headings": [
+        "4. Exhaustive macOS Persistence Enumeration Checklist (part 1)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.3955,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "4. Exhaustive macOS Persistence Enumeration Checklist (part 1)",
+          "score": 33.321,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)",
+          "score": 9.7133,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 2)",
+          "score": 7.0431,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "math_and_scaling_reference.md",
+          "heading": "Statistical Rigor for Audits",
+          "score": 6.5508,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "System Integrity Protection (SIP), SSV, AMFI & Sandbox (part 1)",
+          "score": 6.1268,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q12",
+      "domain": "persistence_mitm",
+      "query": "How do I audit rogue MDM configuration profiles, silent PPPC payloads, and custom Root CA certificates trusted in System Keychain for HTTPS MITM interception?",
+      "relevant_headings": [
+        "4. Exhaustive macOS Persistence Enumeration Checklist (part 2)",
+        "Blind Spot 3: MDM, Configuration Profiles & Account-Level Takeover"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4089,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "4. Exhaustive macOS Persistence Enumeration Checklist (part 2)",
+          "score": 42.4538,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 3: MDM, Configuration Profiles & Account-Level Takeover",
+          "score": 31.2886,
+          "relevant": true
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 2)",
+          "score": 16.2094,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Auditing Mach-O Signatures & Entitlements (part 2)",
+          "score": 10.6071,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "ml_systems_auditing_playbook.md",
+          "heading": "1. Core Audit Discipline (Zero Sycophancy, Evidence First)",
+          "score": 7.4416,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q13",
+      "domain": "persistence_mitm",
+      "query": "Where do macOS Authorization Plugins, PAM modules, LoginHooks, emond rules, and virtual CoreMediaIO camera plugins live for persistence auditing?",
+      "relevant_headings": [
+        "4. Exhaustive macOS Persistence Enumeration Checklist (part 3)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.3988,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "4. Exhaustive macOS Persistence Enumeration Checklist (part 3)",
+          "score": 34.3453,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "4. Exhaustive macOS Persistence Enumeration Checklist (part 4)",
+          "score": 23.4957,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 1)",
+          "score": 13.4938,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Trusted Open-Source Defensive Auditing Tools for macOS (part 1)",
+          "score": 10.1443,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "macOS Kernel Internals, Endpoint Detection & Counter-Surveillance Forensics (Defensive Auditing Reference)",
+          "score": 6.7916,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q14",
+      "domain": "signed_daemon_blindspots",
+      "query": "Why do unsigned-binary scanners miss covert screen sharing on macOS, and how do I audit screensharingd, ARDAgent, AirPlayXPCHelper, and Remote Login?",
+      "relevant_headings": [
+        "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 1)",
+        "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 2)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.3928,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 1)",
+          "score": 31.0743,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "8. Custom macOS Detection Engineering: Blind Spots, Screen-Mirroring Forensics & Below-OS Boundaries",
+          "score": 16.5481,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 2)",
+          "score": 13.7822,
+          "relevant": true
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 10.5991,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "4. Exhaustive macOS Persistence Enumeration Checklist (part 1)",
+          "score": 7.5411,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q15",
+      "domain": "egress_network_monitoring",
+      "query": "Why is process-list polling insufficient to catch continuous screen mirroring or audio exfiltration, and how should LuLu, Little Snitch, and router flow monitoring be combined?",
+      "relevant_headings": [
+        "Blind Spot 2: Process-List Polling vs. Egress-Flow & Kernel-Event Detection (part 1)",
+        "Blind Spot 2: Process-List Polling vs. Egress-Flow & Kernel-Event Detection (part 2)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4137,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 2: Process-List Polling vs. Egress-Flow & Kernel-Event Detection (part 1)",
+          "score": 39.9744,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "5. Network, DNS & Traffic Surveillance Auditing",
+          "score": 12.2822,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 2: Process-List Polling vs. Egress-Flow & Kernel-Event Detection (part 2)",
+          "score": 10.9916,
+          "relevant": true
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 4: Below-the-OS Physical, Peripheral & Hypervisor Boundaries",
+          "score": 9.5704,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "TCC (Transparency, Consent, and Control) \u2014 Camera, Mic, Screen & File Surveillance Audit (part 2)",
+          "score": 7.8721,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q16",
+      "domain": "egress_network_monitoring",
+      "query": "How do I audit active macOS sockets, DNS resolvers, WPAD or PAC proxy hijacking, and hidden pfctl redirect rules forwarding traffic to a local MITM proxy?",
+      "relevant_headings": [
+        "5. Network, DNS & Traffic Surveillance Auditing"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4411,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "5. Network, DNS & Traffic Surveillance Auditing",
+          "score": 57.6253,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "4. Exhaustive macOS Persistence Enumeration Checklist (part 2)",
+          "score": 18.1983,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 8.5374,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Trusted Open-Source Defensive Auditing Tools for macOS (part 1)",
+          "score": 7.8414,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 2: Process-List Polling vs. Egress-Flow & Kernel-Event Detection (part 1)",
+          "score": 7.164,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q17",
+      "domain": "below_os_boundaries",
+      "query": "Why can't XNU or ESF detect inline HDMI or USB-C capture dongles and hypervisor host-side screen capture, and what system_profiler command audits display and Thunderbolt topology?",
+      "relevant_headings": [
+        "Blind Spot 4: Below-the-OS Physical, Peripheral & Hypervisor Boundaries"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.4108,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 4: Below-the-OS Physical, Peripheral & Hypervisor Boundaries",
+          "score": 58.8236,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps (part 1)",
+          "score": 9.0479,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "math_and_scaling_reference.md",
+          "heading": "Statistical Rigor for Audits",
+          "score": 6.9356,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)",
+          "score": 6.6683,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 2)",
+          "score": 6.4982,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q18",
+      "domain": "zeroclick_forensics_recovery",
+      "query": "Which DiagnosticReports crash targets such as BlastDoor, IMTranscoderAgent, WebKit, ImageIO, and CoreAudio signal potential zero-click spyware exploitation?",
+      "relevant_headings": [
+        "High-Value Zero-Click & Implant Forensic Artifacts (part 1)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.3772,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "High-Value Zero-Click & Implant Forensic Artifacts (part 1)",
+          "score": 28.0124,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 12.411,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "High-Value Zero-Click & Implant Forensic Artifacts (part 3)",
+          "score": 9.02,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "6. Hunting Nation-State Spyware & Zero-Click Implants (Forensic Methodology)",
+          "score": 8.1755,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "High-Value Zero-Click & Implant Forensic Artifacts (part 2)",
+          "score": 5.0849,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q19",
+      "domain": "zeroclick_forensics_recovery",
+      "query": "How does netusage.sqlite reveal network exfiltration from a deleted binary, and how is Amnesty Tech MVT used to scan linked iPhone backups for spyware IOCs?",
+      "relevant_headings": [
+        "High-Value Zero-Click & Implant Forensic Artifacts (part 2)",
+        "High-Value Zero-Click & Implant Forensic Artifacts (part 3)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.3995,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "High-Value Zero-Click & Implant Forensic Artifacts (part 2)",
+          "score": 31.6266,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Trusted Open-Source Defensive Auditing Tools for macOS (part 2)",
+          "score": 18.6133,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "High-Value Zero-Click & Implant Forensic Artifacts (part 3)",
+          "score": 16.4454,
+          "relevant": true
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Trusted Open-Source Defensive Auditing Tools for macOS (part 1)",
+          "score": 11.9313,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 10.7604,
+          "relevant": false
+        }
+      ]
+    },
+    {
+      "id": "Q20",
+      "domain": "zeroclick_forensics_recovery",
+      "query": "Once a Mac compromise is confirmed, what containment, clean-device credential rotation, and full Apple Configurator DFU Restore recovery steps should be taken?",
+      "relevant_headings": [
+        "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)"
+      ],
+      "first_relevant_rank": 1,
+      "hit_at_1": true,
+      "hit_at_3": true,
+      "hit_at_5": true,
+      "reciprocal_rank_at_5": 1.0,
+      "source_at_1_macos": true,
+      "latency_ms": 0.403,
+      "top_hits": [
+        {
+          "rank": 1,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 2)",
+          "score": 26.1034,
+          "relevant": true
+        },
+        {
+          "rank": 2,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "7. Structured Triage Playbook (Read-Only Non-Destructive Audit Order) (part 1)",
+          "score": 5.9098,
+          "relevant": false
+        },
+        {
+          "rank": 3,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Blind Spot 3: MDM, Configuration Profiles & Account-Level Takeover",
+          "score": 5.7202,
+          "relevant": false
+        },
+        {
+          "rank": 4,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Endpoint Security Framework (`ESF`) & `eslogger` (part 1)",
+          "score": 5.3946,
+          "relevant": false
+        },
+        {
+          "rank": 5,
+          "source": "macos_kernel_detection_forensics.md",
+          "heading": "Apple Silicon Hardware Security Mitigations (M1\u2013M4+ Architecture) (part 1)",
+          "score": 5.0216,
+          "relevant": false
+        }
+      ]
+    }
+  ]
+}

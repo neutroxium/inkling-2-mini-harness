@@ -20,7 +20,12 @@ STOPWORDS = {
 
 
 def tokenize(text: str) -> List[str]:
-    return [t for t in TOKEN_RE.findall(text.lower()) if len(t) > 1 and t not in STOPWORDS]
+    out: List[str] = []
+    for raw_t in TOKEN_RE.findall(text.lower()):
+        t = raw_t.strip("._-")
+        if len(t) > 1 and t not in STOPWORDS:
+            out.append(t)
+    return out
 
 
 @dataclass
@@ -41,8 +46,12 @@ def chunk_markdown(path: Path, max_chars: int = 1200) -> List[Chunk]:
     cur_heading = path.name
     buf: List[str] = []
 
+    in_fence = False
     for line in raw.splitlines():
-        if line.startswith("#"):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            buf.append(line)
+        elif not in_fence and line.startswith("#"):
             if buf:
                 sections.append((cur_heading, "\n".join(buf).strip()))
                 buf = []

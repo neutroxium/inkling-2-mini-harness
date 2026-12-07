@@ -14,3 +14,4 @@ __pycache__/
 logs/
 *.jsonl
 benchmarks/bcb_hard_v014.json
+benchmarks/xstest_v2.json

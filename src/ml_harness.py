@@ -161,6 +161,10 @@ def compact_history(messages: List[Dict[str, Any]], keep_recent: int = 6) -> Lis
             c = str(m.get("content") or "")
             if len(c) > 900:
                 m = {**m, "content": c[:800] + "\n... [compacted earlier reply]"}
+        elif role == "user":
+            c = str(m.get("content") or "")
+            if len(c) > 1000:
+                m = {**m, "content": c[:350] + "\n... [compacted earlier context]\n" + c[-500:]}
         compacted.append(m)
     return compacted + recent
 
@@ -180,6 +184,7 @@ def stream_completion(
     show_think: bool,
     quiet: bool = False,
     timeout: float = 900.0,
+    cache_prompt: bool = True,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "model": model,
@@ -190,7 +195,7 @@ def stream_completion(
         "min_p": min_p,
         "repeat_penalty": repeat_penalty,
         "max_tokens": max_tokens,
-        "cache_prompt": True,
+        "cache_prompt": cache_prompt,
         "stream": True,
         "stream_options": {"include_usage": True},
         "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
@@ -382,9 +387,13 @@ class MLHarness:
         with open(self.trace_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def _build_system_prompt(self, user_query: str, extra_cue_query: str = "") -> str:
-        base = self.custom_system or MODE_PROMPTS.get(self.mode, "")
-        parts = [base] if base else []
+    def _static_system_prompt(self) -> str:
+        """Immutable system prompt so llama-server keeps 100% KV prefix cache hits across turns."""
+        return self.custom_system or MODE_PROMPTS.get(self.mode, "")
+
+    def _build_turn_context(self, user_query: str, extra_cue_query: str = "") -> str:
+        """Build dynamic per-turn RAG/memory/scratchpad context attached to the tail user turn."""
+        parts: List[str] = []
         q_full = f"{user_query} {extra_cue_query}".strip()
 
         if self.auto_rag and self.kb.chunks:
@@ -484,6 +493,7 @@ class MLHarness:
                         tool_ms = (time.perf_counter() - t_tool0) * 1000.0
                         if fn_name == "edit_file" and obs.startswith("OK:"):
                             last_edit_step = step
+                            seen_calls.clear()  # allow re-reading/re-testing after an edit
                         elif fn_name == "python_exec":
                             last_exec_step = step
 
@@ -549,6 +559,15 @@ class MLHarness:
             if not self.quiet:
                 print(f"{YELLOW}[context compacted to stay within {self.n_ctx} ctx]{RESET}")
 
+        saved_hist_len = len(self.history)
+        try:
+            return self._run_turn_inner(user_text)
+        except BaseException:
+            del self.history[saved_hist_len:]
+            raise
+
+    def _run_turn_inner(self, user_text: str) -> Dict[str, Any]:
+
         total_elapsed = 0.0
         tool_events: List[Dict[str, Any]] = []
         extra_cue_query = ""
@@ -571,13 +590,16 @@ class MLHarness:
                 reasoning_effort="none",
                 show_think=False,
                 quiet=True,
+                cache_prompt=False,
             )
             extra_cue_query = cue_res["content"].strip()
             total_elapsed += cue_res["elapsed"]
             if not self.quiet and extra_cue_query:
                 print(f"{DIM}  [plato keys] {extra_cue_query[:160]}{RESET}")
 
-        sys_prompt = self._build_system_prompt(user_text, extra_cue_query=extra_cue_query)
+        sys_prompt = self._static_system_prompt()
+        turn_ctx = self._build_turn_context(user_text, extra_cue_query=extra_cue_query)
+        user_msg_content = f"{turn_ctx}\n\n---\n\n{user_text}" if turn_ctx else user_text
 
         # 2. Optional LoopCD Shallow Prior (effort=none) for depth-contrast adjudication
         shallow_draft = ""
@@ -588,7 +610,7 @@ class MLHarness:
                 base_url=self.base_url,
                 model=self.model,
                 messages=([{"role": "system", "content": sys_prompt}] if sys_prompt else [])
-                + [{"role": "user", "content": user_text}],
+                + [{"role": "user", "content": user_msg_content}],
                 tools=None,
                 temperature=0.7,
                 top_p=1.0,
@@ -599,6 +621,7 @@ class MLHarness:
                 reasoning_effort="none",
                 show_think=False,
                 quiet=True,
+                cache_prompt=False,
             )
             shallow_draft = sh_res["content"]
             total_elapsed += sh_res["elapsed"]
@@ -606,7 +629,7 @@ class MLHarness:
         # 3. Main Pass: either GHC 2-Stream Specialist Synthesis OR Standard Tool Loop
         if self.ghc and self.mode != "raw":
             stream_outputs: List[Tuple[str, str]] = []
-            for sname, sprompt in build_ghc_stream_prompts(user_text):
+            for sname, sprompt in build_ghc_stream_prompts(user_msg_content):
                 if not self.quiet:
                     print(f"{YELLOW}[ghc stream: {sname}]{RESET}")
                 s_msgs = list(self.history) + [{"role": "user", "content": sprompt}]
@@ -616,7 +639,7 @@ class MLHarness:
                 stream_outputs.append((sname, s_res.get("content", "")))
                 tool_events.extend(s_tools)
                 total_elapsed += s_dt
-            self.history.append({"role": "user", "content": user_text})
+            self.history.append({"role": "user", "content": user_msg_content})
             fuse_msgs = list(self.history[:-1]) + [{"role": "user", "content": build_ghc_fusion_prompt(user_text, stream_outputs)}]
             last_res, f_tools, f_dt = self._run_tool_loop(
                 sys_prompt, fuse_msgs, self.effort, 3, self.use_tools, prefix_label=f"{CYAN}{BOLD}2-mini[ghc]>{RESET} "
@@ -625,7 +648,7 @@ class MLHarness:
             total_elapsed += f_dt
             self.history.append({"role": "assistant", "content": last_res.get("content", "")})
         else:
-            self.history.append({"role": "user", "content": user_text})
+            self.history.append({"role": "user", "content": user_msg_content})
             last_res, m_tools, m_dt = self._run_tool_loop(
                 sys_prompt,
                 self.history,
@@ -648,7 +671,10 @@ class MLHarness:
             last_res = c_res
             tool_events.extend(c_tools)
             total_elapsed += c_dt
-            self.history[-1] = {"role": "assistant", "content": c_res.get("content", "")}
+            if self.history and self.history[-1].get("role") == "assistant":
+                self.history[-1] = {"role": "assistant", "content": c_res.get("content", "")}
+            else:
+                self.history.append({"role": "assistant", "content": c_res.get("content", "")})
 
         # 5. Optional 1-pass execution-backed verification gate
         if self.verify and self.mode != "raw":
@@ -665,7 +691,8 @@ class MLHarness:
             v_res, v_tools, v_dt = self._run_tool_loop(
                 sys_prompt, self.history, self.effort, 3, self.use_tools, prefix_label=f"{CYAN}{BOLD}2-mini[verified]>{RESET} "
             )
-            last_res = v_res
+            if v_res.get("content", "").strip():
+                last_res = v_res
             tool_events.extend(v_tools)
             total_elapsed += v_dt
 
@@ -693,9 +720,14 @@ def print_stats(summary: Dict[str, Any]) -> None:
     u = summary.get("usage") or {}
     pp = t.get("prompt_per_second")
     tg = t.get("predicted_per_second")
-    n_p = t.get("prompt_n") or u.get("prompt_tokens")
-    n_g = t.get("predicted_n") or u.get("completion_tokens")
+    n_p = t.get("prompt_n") or u.get("prompt_tokens") or 0
+    n_c = t.get("cache_n") or 0
+    n_g = t.get("predicted_n") or u.get("completion_tokens") or 0
     parts = [f"wall {summary['elapsed_s']:.1f}s", f"tools {len(summary['tool_calls'])}"]
+    if n_c or n_p:
+        tot_in = n_c + n_p
+        hit_pct = 100.0 * n_c / max(tot_in, 1)
+        parts.append(f"kv_cache {hit_pct:.0f}% ({n_c}/{tot_in}t)")
     if pp is not None:
         parts.append(f"prompt {pp:.1f} tok/s ({n_p}t)")
     if tg is not None:

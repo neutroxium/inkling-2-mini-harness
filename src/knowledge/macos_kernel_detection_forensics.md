@@ -258,4 +258,49 @@ When auditing a potentially compromised Mac, follow strict forensic order of vol
 3. **Audit Persistence & Code Signatures**: `sudo sfltool dumpbtm`, KnockKnock / `osquery` persistence sweep, verify every non-Apple binary with `codesign --verify --deep --strict -vvv`.
 4. **Audit Surveillance & Privacy Grants**: Dump System & User `TCC.db`, inspect `CoreMediaIO`/Audio plugins, check `CGEventTap` / Accessibility / Screen Recording / Mic / Camera grants, inspect Unified Logging for `tccd`/`coreaudiod`/`UVCExtension`.
 5. **Hunt Historical & Zero-Click Traces**: Parse `DiagnosticReports` crashes (`BlastDoor`, `IMTranscoderAgent`, `WebKit`), `netusage.sqlite` (deleted-binary network history), `QuarantineEventsV2`, `XProtect` logs, and run `mvt-ios` against linked iOS device backups.
-6. **Containment & Recovery (if compromise confirmed)**: Isolate from network immediately (disconnect Wi-Fi/Ethernet, do NOT trust local firewall alone), rotate credentials & Apple ID/iCloud keys from a **known-clean** device, inspect Apple ID trusted devices & Recovery Contacts, perform a full **DFU Restore** via Apple Configurator (reflashes firmware + SEP/iBoot + fresh SSV macOS), and enable **Lockdown Mode** + hardware security keys (FIDO2).
+6. **Containment & Recovery (if compromise confirmed)**: Isolate from network immediately (disconnect Wi-Fi/Ethernet, do NOT trust local firewall alone), back up ONLY raw documents/code (never apps, LaunchAgents, or system settings), rotate all passwords, SSH keys, API/HF tokens, and Apple ID/iCloud keys from a **known-clean** device, inspect Apple ID trusted devices & Recovery Contacts, run **Erase All Content and Settings** or a full **DFU Restore** via Apple Configurator (reflashes firmware + SEP/iBoot + fresh SSV macOS), and enable **FileVault** + **macOS Firewall** + **Lockdown Mode** + hardware security keys (FIDO2).
+
+---
+
+## 8. Custom macOS Detection Engineering: Blind Spots, Screen-Mirroring Forensics & Below-OS Boundaries
+
+Building or auditing custom macOS surveillance detectors requires closing four classic blind spots that naive unsigned-binary or process-name scanners routinely miss:
+
+### Blind Spot 1: Living Off Signed Apple Daemons & Trusted Apps
+- Detectors that only flag unsigned/unknown binaries miss **Apple-signed built-in remote/capture daemons** (`screensharingd`, `ARDAgent`, `AirPlayXPCHelper`, `screencapture`, `ScreenCaptureKit` / `CGWindowListCreateImage` callers) as well as legitimate signed apps (remote-support tools, Electron apps, browsers, conferencing clients) that already hold **TCC Screen & System Audio Recording** (`kTCCServiceScreenCapture`, `kTCCServiceAudioCapture`) or **Accessibility** (`kTCCServiceAccessibility`).
+- **Audit commands for built-in sharing & screen-capture surfaces**:
+  ```bash
+  # Check Unified Logs for Screen Sharing, Apple Remote Desktop (ARD), AirPlay & TCC screen-capture events
+  log show --last 24h --predicate 'process == "screensharingd" OR process == "ARDAgent" OR process == "AirPlayXPCHelper" OR subsystem == "com.apple.TCC"' --info
+
+  # Verify Remote Login (SSH), Remote Apple Events, Screen Sharing, and ARD state
+  sudo systemsetup -getremotelogin -getremoteappleevents
+  sudo launchctl print system/com.apple.screensharing 2>/dev/null | grep -E "state|active count"
+  sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart -status 2>/dev/null
+  defaults read com.apple.controlcenter AirplayRecieverEnabled 2>/dev/null
+  ```
+- **Hardening**: Confirm **Screen Sharing**, **Remote Management (ARD)**, **Remote Login (SSH)**, and **AirPlay Receiver** are OFF in System Settings -> General -> Sharing; prune every non-essential entry in **Screen & System Audio Recording**, **Accessibility**, and **Full Disk Access**.
+
+### Blind Spot 2: Process-List Polling vs. Egress-Flow & Kernel-Event Detection
+- Polling `ps` / `proc_listpids` misses short-lived captures (burst screenshots/audio clips), renamed/repacked binaries, and `launchd`-spawned helpers.
+- **Physical law of remote surveillance**: Continuous screen mirroring or live audio exfiltration MUST either write to local disk (detectable via FSEvents / ESF `CREATE`/`WRITE` / sudden disk I/O) or sustain outbound network traffic (detectable at the **egress layer** even if the local binary is Apple-signed or disguised).
+- **Detection engineering best practices**:
+  1. **Kernel-backed event telemetry (ESF)** instead of polling: subscribe to `ES_EVENT_TYPE_NOTIFY_EXEC`, `BTM_LAUNCH_ITEM_ADD`, `TCC_MODIFY`, `GET_TASK`, and `CS_INVALIDATED`.
+  2. **Application-layer + router-level egress monitoring**: combine an `NEFilterDataProvider` outbound firewall (**LuLu** [free/open-source] or **Little Snitch**) with **router/gateway flow inspection** (NetFlow/sFlow/Zeek/pfSense/OpenWrt) so sustained outbound UDP/TCP streams (WebRTC, QUIC, VNC/RFB 5900, ARD 3283, reverse HTTPS tunnels) surface even if host telemetry is bypassed.
+  3. **Correlate process -> socket -> TCC grant**: flag any process holding `kTCCServiceScreenCapture` or `kTCCServiceMicrophone` that sustains outbound throughput (`nettop -P -L 2 -J bytes_out`) when the user is not in an active call.
+
+### Blind Spot 3: MDM, Configuration Profiles & Account-Level Takeover
+- A rogue MDM enrollment profile, silent `PPPC` (Privacy Preferences Policy Control) payload, enabled ARD/SSH service, or compromised Apple Account / iCloud / remote-access credential will not trigger traditional malware or YARA signatures.
+- **Audit**: `profiles list -all`, `profiles status -type enrollment`, `profiles show -output stdout-xml` (inspect for `PrivacyPreferencesPolicyControl` payloads granting silent ScreenCapture/FDA/Accessibility), plus audit Apple Account trusted devices and active SSH authorized keys (`~/.ssh/authorized_keys`).
+
+### Blind Spot 4: Below-the-OS Physical, Peripheral & Hypervisor Boundaries
+- Hardware implants on external display paths (inline HDMI/DisplayPort/USB-C capture dongles, compromised docks/hubs) and **hypervisor host-side capture** (when macOS runs inside a VM) sit completely below the XNU kernel boundary and are invisible to user-space or ESF monitors.
+- **Physical & display boundary audit**:
+  ```bash
+  # Enumerate all connected displays, resolution/mirroring flags, and USB/Thunderbolt topology
+  system_profiler SPDisplaysDataType SPUSBDataType SPThunderboltDataType
+  ```
+  - Disconnect unfamiliar docks, hubs, and inline HDMI/USB-C adapters.
+  - Verify `System Settings -> Displays` lists ONLY known physical displays with **Mirroring OFF** and no ghost/virtual EDID display attached.
+  - On virtualized macOS, treat the hypervisor host as part of the Trusted Computing Base (TCB) — host-level screen/memory capture cannot be detected reliably from inside the guest.
+
