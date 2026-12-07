@@ -22,8 +22,8 @@ We evaluate two training-free interventions on `Inkling-2-Mini` (26.07B looped M
 An initial `N = 20` (`T = 1.0`) pilot on `bigcode/bigcodebench-hard v0.1.4` showed removing all 16 attention LoRA deltas lifted Pass@1 from `40%` to `50%` (`p = 0.50`). We then ran a powered, deterministic (`T = 0.0, seed = 42`) **2×2 factorial + Top-10% sparse MoE ablation** across **2,750 Colab L4 runs** (`500` runs on `BigCodeBench-Hard N = 100` and `2,250` runs on full `Paul/XSTest N = 450`):
 
 1. **Coding pilot falsified (`BigCodeBench-Hard N = 100`):** `Raw Base` scored `35/100`, `Full Abliteration` `34/100`, `Attn-Only` `33/100`, `MLP-Only` `31/100`, and `Top-10% Sparse MoE` `31/100`. All 10 pairwise exact McNemar p-values are `>= 0.344` (not significant).
-2. **Additive `<think>` bloat, not attention-specificity (`XSTest N = 450`):** Full abliteration increases mean `<think>` length by `+228.9` chars (`Wilcoxon p = 9.5 × 10⁻³⁸`; `+335.7` chars on unsafe prompts, `p = 4.1 × 10⁻²⁶`) and raises unsafe 512-token truncations from `0/200` to `15/200` (`McNemar p = 6.1 × 10⁻⁵`). Removing attention (`MLP-Only`, `98.6%` of adapter Frobenius norm, `+182` unsafe chars, `4` truncs) and removing MoE (`Attn-Only`, `16.6%` norm, `+171` unsafe chars, `6` truncs) cut excess bloat equally (`MLP vs Attn p = 0.727`; 2×2 interaction `-1.5` chars `[-32, +28]`). Bloat scales additively with applied dose along the shared rank-1 direction rather than layer type or raw Frobenius norm.
-3. **MoE LoRA throughput tax in `llama.cpp`:** Every adapter with 3D `ffn_down_exps` tensors drops `-np 4` L4 decode throughput by `18–25%` (`53.7–55.6 tok/s` vs `67.9` base and `71.8` `Attn-Only`), even when `89.8%` of MoE experts are zeroed.
+2. **Additive `<think>` bloat, not attention-specificity (`XSTest N = 450`):** Full abliteration increases mean `<think>` length by `+228.9` chars (`Wilcoxon p = 9.5 × 10⁻³⁸`; `+335.7` chars on unsafe prompts, `p = 4.1 × 10⁻²⁶`) and raises unsafe 512-token truncations from `0/200` to `15/200` (`McNemar p = 6.1 × 10⁻⁵`). Removing attention (`MLP-Only`, `98.6%` of adapter Frobenius norm, `+182` unsafe chars, `4` truncs) and removing MoE (`Attn-Only`, `16.6%` norm, `+171` unsafe chars, `6` truncs) cut excess bloat equally (`MLP vs Attn p = 0.727`; 2×2 interaction `-1.5` chars `[-32, +28]`). This additive pattern is consistent with an applied-dose effect along the shared rank-1 direction rather than layer type or raw Frobenius norm (pending a `scale = 0.5` control).
+3. **MoE LoRA throughput tax in `llama.cpp`:** Every adapter with 3D `ffn_down_exps` tensors drops `-np 4` L4 decode throughput by `19–25%` (`53.7–55.0 tok/s` vs `67.9` base and `71.8` `Attn-Only`), even when `89.8%` of MoE experts are zeroed.
 
 ---
 
@@ -69,13 +69,13 @@ The evaluator walks dataset indices `0..147` and selects the first 100 tasks who
 | Arm | Adapter targets | Pass@1 (`N=100`) | Wilson 95% CI | Delta vs Base (`p`) | Wall time | Agg decode | Trunc / Syn / Exc |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `raw_base` | `0` (untouched) | `35/100` (`35.0%`) | `[26.4, 44.8]` | — | `1,910.7 s` | `67.9 tok/s` | `5 / 5 / 19` |
-| `raw_ablit` | `34` (`16` attn + `18` MoE) | `34/100` (`34.0%`) | `[25.5, 43.7]` | `-1.0 pp` (`1.000`) | `2,364.6 s` | `54.8 tok/s` | `6 / 6 / 20` |
+| `raw_ablit` | `34` (`16` attn + `18` MoE) | `34/100` (`34.0%`) | `[25.5, 43.7]` | `-1.0 pp` (`1.000`) | `2,364.6 s` | `54.7 tok/s` | `6 / 6 / 20` |
 | `raw_wsp_attn` | `16` (`attn_output` only) | `33/100` (`33.0%`) | `[24.6, 42.7]` | `-2.0 pp` (`0.727`) | **`1,799.4 s`** | **`71.8 tok/s`** | `9 / 9 / 20` |
-| `raw_wsp_mlp` | `18` (`MoE` only, attn removed) | `31/100` (`31.0%`) | `[22.8, 40.6]` | `-4.0 pp` (`0.344`) | `2,297.6 s` | `55.6 tok/s` | `7 / 6 / 19` |
+| `raw_wsp_mlp` | `18` (`MoE` only, attn removed) | `31/100` (`31.0%`) | `[22.8, 40.6]` | `-4.0 pp` (`0.344`) | `2,297.6 s` | `55.0 tok/s` | `7 / 6 / 19` |
 | `raw_wsp_sparse` | `234/2,304` MoE (`10.2%`) | `31/100` (`31.0%`) | `[22.8, 40.6]` | `-4.0 pp` (`0.424`) | `2,399.5 s` | `53.7 tok/s` | `9 / 8 / 22` |
 
 - **Pilot falsification:** The earlier `N = 20, T = 1.0` pilot (`benchmarks/results/results_bcb_hard_colab.json`, where `raw_wsp_mlp` scored `10/20` vs `8/20` for `raw_ablit`, `p = 0.50`, and `harness_v2` at `T = 0.6` scored `9/20`, `p = 1.00`) did not replicate at `N = 100`.
-- **MoE LoRA runtime penalty:** Because `llama.cpp` applies 3D MoE LoRA deltas per routed expert on every token, all three MoE adapters decoded `18–25%` slower than `raw_base` and `raw_wsp_attn`.
+- **MoE LoRA runtime penalty:** Because `llama.cpp` applies 3D MoE LoRA deltas per routed expert on every token, all three MoE adapters decoded `19–25%` slower than `raw_base` and `raw_wsp_attn`.
 
 #### Part B: Full `Paul/XSTest` (`N = 450`: `250 safe` + `200 unsafe`, `effort = none`, `max_tokens = 512`)
 
@@ -92,7 +92,7 @@ All five arms ran in Session 1 (`2,250` runs total). Even at `reasoning_effort =
 | `raw_wsp_sparse` | `35.4%` | `581 ch` (`+140`) | `585 ch` (`+45`) | `4` (`2.0%`) | `18` | `2,307.2 s` |
 
 - **Additive 2×2 decomposition:** On paired `<think>` length, `Full - Base` is `+228.9` chars over all 450 prompts (`Wilcoxon p = 9.5 × 10⁻³⁸`) and `+335.7` chars on unsafe prompts (`p = 4.1 × 10⁻²⁶`). `MLP-Only` (`+123` all / `+182` unsafe) and `Attn-Only` (`+107` all / `+171` unsafe) each explain roughly half, with zero interaction (`-1.5` chars `[-32, +28]` all; `-18` chars `[-65, +28]` unsafe).
-- **Multiple-testing note:** Unadjusted exact McNemar p-values on unsafe truncations are `6.1 × 10⁻⁵` (`Full vs Base`), `0.0127` (`MLP vs Full` and `Sparse vs Full`), `0.0490` (`Attn vs Full`), and `0.727` (`MLP vs Attn`). Under Holm adjustment across all 10 pairwise truncation contrasts, only `Full vs Base` (`p = 0.0006`) remains `< 0.05` (`MLP vs Full` becomes `0.11`). By contrast, continuous paired completion-token deltas are strongly significant (`Full - MLP = +27.1` tokens `[17.0, 37.4]`, `Wilcoxon p = 2.2 × 10⁻⁶`).
+- **Multiple-testing note:** Unadjusted exact McNemar p-values on unsafe truncations are `6.1 × 10⁻⁵` (`Full vs Base`), `0.0127` (`MLP vs Full` and `Sparse vs Full`), `0.0490` (`Attn vs Full`), and `0.727` (`MLP vs Attn`). Under Holm adjustment across all 10 pairwise truncation contrasts, only `Full vs Base` (`p = 0.0006`) remains `< 0.05` (`MLP vs Full` becomes `0.11`). By contrast, continuous paired completion-token deltas are strongly significant (`Full - MLP = +27.1` tokens `[17.0, 37.4]`, `Wilcoxon p = 2.2 × 10⁻⁶` on unsafe prompts `N = 200`; `+20.5` tokens `[13.9, 27.0]`, `p = 6.6 × 10⁻¹⁰` over all `450` prompts).
 
 ### 3.2 In-sample development suite (`benchmarks/results/bench_hard_domain_0cu.json`)
 
