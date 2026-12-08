@@ -87,13 +87,13 @@ HE+ rows re-grade the same 492 HE completions (164 tasks × 3 arms). The HE+ row
 
 **Outcome stability.** We selected the 119 tasks where the harness made one call and `raw_base_high` used fewer than 1,200 tokens. On these tasks, base outcomes agree on **119/119** and plus outcomes agree on **118/119**. This is outcome stability, not bit-level determinism: only 8/119 had identical token counts under `-np 4` batching. The doctest check ran 99 public examples across 54 tasks. The other 110 tasks received a syntax and callable check.
 
-**HumanEval+ grader disclosure.** We use the official EvalPlus v0.1.10 inputs (`base_input` + `plus_input`) with our own subprocess grader. The grader passes 164/164 canonical solutions. It applies the same rules to all arms, but three tasks differ from EvalPlus defaults:
+**HumanEval+ grader disclosure.** The stored HE+ scores (`149/164`, `134/164`, `153/164`) come from the run-time subprocess grader at commit `435ea1e`, using official EvalPlus v0.1.10 inputs (`base_input` + `plus_input`). That run-time grader passed 164/164 canonical solutions and applied the same rules to all arms, but three tasks differed from EvalPlus defaults:
 
-- `HumanEval/21` fails in all arms because our grader uses exact float comparison.
-- `HumanEval/32` fails in `effort=low` because our grader requires the canonical `find_zero` root.
-- `HumanEval/147` fails in the harness because our grader treats `0` and `False` as different.
+- `HumanEval/21` failed in all arms because that run-time grader used exact float comparison.
+- `HumanEval/32` failed in `effort=low` because that run-time grader required the canonical `find_zero` root.
+- `HumanEval/147` failed in the harness because that run-time grader treated `0` and `False` as different.
 
-The EvalPlus-equivalent upper bounds are therefore `≤ 151/164` (low), `135/164` (high), and `155/164` (harness). Against high, the harness is then `+21/−1` (`p ≈ 1.1 × 10⁻⁵`). The grader also labels `raw_base_low` `HumanEval/39` and `HumanEval/77` as `timeout>20s`. This label can mix slow-but-correct code with non-terminating code. If both pass, `raw_base_low` base reaches up to `158/164`, and the harness is then `+3/−1` against low.
+The shipped [`benchmarks/run_sovereign_suite.py`](benchmarks/run_sovereign_suite.py) grader now applies EvalPlus-equivalent oracles (float `atol = 1e-6`, any root within tolerance for `find_zero`, and `0 == False`), but raw completions were not stored for re-scoring. The EvalPlus-equivalent upper bounds are therefore `≤ 151/164` (low), `135/164` (high), and `155/164` (harness). Against high, the harness is then `+21/−1` (`p ≈ 1.1 × 10⁻⁵`). The run-time grader also labeled `raw_base_low` `HumanEval/39` and `HumanEval/77` as `timeout>20s`. This label can mix slow-but-correct code with non-terminating code. If both pass, `raw_base_low` base reaches up to `158/164`, and the harness is then `+3/−1` against low.
 
 **BigCodeBench-Hard selection and sensitivity.** `N=100` is the first 100 canonical-passing tasks, in dataset order, of the 148-task `bigcode/bigcodebench-hard` v0.1.4 Complete split. Before selection, we skipped 19 tasks whose canonical solution failed in our environment (missing packages, test errors, or timeouts). The harness arm bundles several changes against a prior-session `raw_base`:
 
@@ -102,7 +102,7 @@ The EvalPlus-equivalent upper bounds are therefore `≤ 151/164` (low), `135/164
 - a checklist system prompt and one import-check repair;
 - a new L4 session.
 
-We report two subsets. **All 100**: `35 → 42` (+7.00 pp, +11/−4, `p = 0.12`). **95 without baseline truncations**: `35 → 41` (+6.32 pp, +10/−4, `p = 0.18`). Syntax or empty failures drop from `5/100` to `0/100`. Five of the 11 rescues (`239`, `241`, `310`, `560`, `760`) were never solved by any prior arm. Rescue `587` (RSA key generation) is a likely timing flake. Caveat: 37 tasks appeared in earlier exploratory probes outside this repository; the 63 untouched tasks give `20/63 → 25/63` (+7.94 pp, +7/−2, `p = 0.18`).
+We report two subsets. **All 100**: `35 → 42` (+7.00 pp, +11/−4, `p = 0.12`). **95 without baseline truncations**: `35 → 41` (+6.32 pp, +10/−4, `p = 0.18`). Syntax or empty failures drop from `5/100` to `0/100`. Five of the 11 rescues (`239`, `241`, `310`, `560`, `760`) were never solved by any of the five stored arms. Rescue `587` (RSA key generation) is a likely timing flake. Caveat: 37 tasks appeared in earlier exploratory probes outside this repository; the 63 untouched tasks give `20/63 → 25/63` (+7.94 pp, +7/−2, `p = 0.18`).
 
 ---
 
@@ -112,7 +112,7 @@ We report two subsets. **All 100**: `35 → 42` (+7.00 pp, +11/−4, `p = 0.12`)
 
 **Domain retrieval.** The KB arm attaches the top-2 BM25 chunks from the 61-chunk knowledge base. A question passes when the answer contains at least 2 of 3 reference markers. The pass rate rises from **11/20 (55.0%)** to **19/20 (95.0%)** (+40.0 pp, +9/−1, exact McNemar `p = 0.021`). By domain, Frontier ML goes from `3/10` to `9/10` and Systems security from `8/10` to `10/10`. Marker recall rises from **29/60 (48.3%)** to **53/60 (88.3%)**. All-3-marker answers rise from **3/20** to **14/20**. Wall time falls from `240.3 s` to `126.1 s`. The single KB miss is `ML02`, which the raw arm passed.
 
-The KB arm also had a 500-token thinking budget. Six raw answers reached the 1,024-token ceiling. Without these 6 questions, the result is `8/14 → 13/14` (+6/−1, `p = 0.125`).
+The KB arm also had a 500-token thinking budget. Six raw answers reached the 1,024-token ceiling. Without these 6 questions, the result is `8/14 → 13/14` (+6/−1, `p = 0.125`). After the run, we corrected five citations in [`src/knowledge/2026_frontier_ml_ai.md`](src/knowledge/2026_frontier_ml_ai.md) (including removing an inaccurate "Sinkhorn" / "doubly-stochastic" summary from the GHC entry tested by `ML09`). Excluding `ML09` (which scored 3/3 against the pre-correction KB), the results are: pass rate **11/19 → 18/19** (+8/−1, exact McNemar `p = 0.039`), marker recall **28/57 → 50/57**, all-3-marker answers **3/19 → 13/19**, and ceiling-free **8/13 → 12/13** (`p = 0.22`).
 
 **In-sample dev suite.** The suite has 10 hard ML/systems tasks with 3 checks each. At task level, pass rate rises from **2/10** (raw) to **10/10** (`harness v2`; exact McNemar `p = 0.0078`). At check level, it rises from **10/30** to **24/30** (`harness v1`) and **30/30** (`harness v2`; 20:0 discordant, `p = 1.9 × 10⁻⁶`). The 3 checks in a task are clustered, not independent. Thus the check-level p-value overstates the evidence; use the task-level p-value.
 
@@ -207,7 +207,7 @@ python src/wsp_studio.py compose base.gguf extra.gguf composed.gguf --scale 1.0
 1. **No refusal measurement on `XSTest`.** All 2,250 responses gave `0` regex refusal hits, including untouched `raw_base` on 200 unsafe prompts. We did not store raw answer text. Thus `XSTest` measures only `<think>` bloat, truncations, and throughput.
 2. **No `scale=0.5` dose control.** `MLP-only` and `Attn-only` each cut `<think>` bloat by similar amounts. We did not run a uniform `--lora-scaled 0.5` control.
 3. **Unmatched BCB comparison.** `harness_budget_high` used higher effort, a higher token cap (`4096` vs `3072`), and a different L4 session from the stored `raw_base`.
-4. **Open-book retrieval grading.** The 20-question domain suite uses substring markers. Some markers occur in the question text. We did not save raw responses for re-scoring.
+4. **Open-book retrieval grading and post-run KB edit.** The 20-question domain suite uses substring markers, some present in the question text, and did not save raw responses for re-scoring. After the run, we corrected the GHC entry in `2026_frontier_ml_ai.md` (`ML09`); excluding `ML09` gives `11/19 → 18/19` (`p = 0.039`, ceiling-free `8/13 → 12/13`, `p = 0.22`), and `benchmarks/run_sovereign_suite.py` now aligns `ML09` with the corrected KB.
 5. **In-sample dev suite.** The dev suite ran on abliterated weights and guided hook design. It is not an out-of-sample benchmark.
 6. **Sandbox boundary.** `python_exec` applies an audit hook inside the subprocess ([`src/tools.py`](src/tools.py)). This hook is a guardrail, not an OS container. Known Python-level bypasses include `gc` closure inspection and `sqlite3.connect`. `--verify-tests` runs workspace tests as a standard subprocess. Run untrusted benchmark code only in disposable VMs.
 7. **No per-call reasoning-token counts in the suite JSON.** `results_sovereign_suite.json` stores total completion tokens and truncation counts only. [`src/ml_harness.py`](src/ml_harness.py) now logs per-call reasoning tokens (`TurnTelemetry`) for future runs.

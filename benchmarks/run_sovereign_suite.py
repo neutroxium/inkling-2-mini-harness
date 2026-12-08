@@ -601,12 +601,12 @@ DOMAIN_QA: List[Dict[str, Any]] = [
     },
     {
         "id": "ML02", "domain": "frontier_ml",
-        "question": "What is the exact contrastive logit formula used in Apple's LoopCD (arXiv:2610.02185) to amplify iterative refinement across loop depths?",
+        "question": "What is the exact contrastive logit formula used in LoopCD (Liu et al., arXiv:2610.02185) to amplify iterative refinement across loop depths?",
         "required_markers": ["loopcd", "2610.02185", "early"],
     },
     {
         "id": "ML03", "domain": "frontier_ml",
-        "question": "How does Plato's Key (Hazy Research, Nov 2026) align factual representations across 12 LLM families, what subspace dimension does it use, and roughly what share of dark memories does it recover?",
+        "question": "How does Plato's Key (Hazy Research, Nov 2026) align factual representations across 12 base LLMs from eight families, what subspace dimension does it use, and roughly what share of dark memories does it recover?",
         "required_markers": ["procrustes", "256", "18%"],
     },
     {
@@ -635,9 +635,11 @@ DOMAIN_QA: List[Dict[str, Any]] = [
         "required_markers": ["26.07", "128", "--no-repack"],
     },
     {
+        # Updated post-run to match corrected GHC summary in 2026_frontier_ml_ai.md
+        # (historical stored run at commit 435ea1e used pre-correction markers).
         "id": "ML09", "domain": "frontier_ml",
-        "question": "How do Grouped Hyper-Connections (GHC, arXiv:2611.31350) prevent norm blowup across multi-stream residual mixing?",
-        "required_markers": ["sinkhorn", "doubly-stochastic", "residual"],
+        "question": "How do Grouped Hyper-Connections (GHC, Li et al., arXiv:2611.31350) expand residual interfaces across attention heads or FFN channels, and what training efficiency gain do they report over Pre-Norm?",
+        "required_markers": ["parallel groups", "35%", "pre-norm"],
     },
     {
         "id": "ML10", "domain": "frontier_ml",
