@@ -556,7 +556,7 @@ def run_benchmark(
                 contrast=False,
                 show_think=False,
                 allow_network=False,
-                audit_dirs=[work_dir],
+                workspace_root=work_dir,
                 quiet=True,
             )
             res = h.run_turn(prompt)

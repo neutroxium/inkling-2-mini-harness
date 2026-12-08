@@ -11,7 +11,10 @@ Zero-CU, pure-NumPy weight-space toolchain:
    - `slice`: compile Attn-only, MLP/MoE-only, layer-range, depth-tapered (`--taper-sigma`),
      or top-K highest-norm MoE expert (`--top-k-experts`) sub-adapters
    - `compose`: combine two GGUF LoRA adapters by projecting the second adapter's output basis
-     onto the orthogonal complement (I - Q_1 Q_1^T) of the first adapter's output basis.
+     onto the orthogonal complement (I - U_1 U_1^T) of the first adapter's numerically non-null
+     output basis (SVD, s > tol * s_max), with exact rank/alpha re-scaling so the composed adapter's
+     effective delta equals  f(a1,r1) B1 A1 + add_scale * f(a2,r2) B2_orth A2,  where f(a,r)=a/r
+     (llama.cpp `alpha ? scale*alpha/rank : scale`).
 """
 
 from __future__ import annotations
@@ -33,6 +36,39 @@ SCALAR_FMT = {
     0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
     6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d",
 }
+_INT_TYPES = {0, 1, 2, 3, 4, 5, 10, 11}
+_FLOAT_TYPES = {6, 12}
+_NP_TO_GGUF = {
+    np.dtype(np.uint8): 0, np.dtype(np.int8): 1, np.dtype(np.uint16): 2, np.dtype(np.int16): 3,
+    np.dtype(np.uint32): 4, np.dtype(np.int32): 5, np.dtype(np.float32): 6, np.dtype(np.bool_): 7,
+    np.dtype(np.uint64): 10, np.dtype(np.int64): 11, np.dtype(np.float64): 12,
+}
+
+
+class GGUFInt(int):
+    """int that remembers its on-disk GGUF scalar type (e.g. 4=uint32) for lossless round-trips."""
+
+    def __new__(cls, value: int, gguf_type: int):
+        obj = super().__new__(cls, value)
+        obj.gguf_type = int(gguf_type)
+        return obj
+
+
+class GGUFFloat(float):
+    """float that remembers its on-disk GGUF scalar type (6=float32, 12=float64)."""
+
+    def __new__(cls, value: float, gguf_type: int):
+        obj = super().__new__(cls, value)
+        obj.gguf_type = int(gguf_type)
+        return obj
+
+
+class GGUFArray(list):
+    """list that remembers its GGUF element type (so empty / homogeneous arrays round-trip exactly)."""
+
+    def __init__(self, items, elem_type: int):
+        super().__init__(items)
+        self.elem_type = int(elem_type)
 
 
 def _rd(f, fmt: str):
@@ -45,13 +81,18 @@ def _rstr(f) -> str:
 
 def _rval(f, t: int):
     if t in SCALAR_FMT:
-        return _rd(f, SCALAR_FMT[t])
+        v = _rd(f, SCALAR_FMT[t])
+        if t in _INT_TYPES:
+            return GGUFInt(v, t)
+        if t in _FLOAT_TYPES:
+            return GGUFFloat(v, t)
+        return v
     if t == 8:
         return _rstr(f)
     if t == 9:
         et = _rd(f, "<I")
         n = _rd(f, "<Q")
-        return [_rval(f, et) for _ in range(n)]
+        return GGUFArray([_rval(f, et) for _ in range(n)], et)
     raise ValueError(f"Unsupported GGUF KV type {t}")
 
 
@@ -62,7 +103,26 @@ def _wstr(buf: bytearray, s: str) -> None:
 
 
 def _wval(buf: bytearray, v: Any) -> int:
-    """Return GGUF type code and append encoded payload (without type tag)."""
+    """Return GGUF type code and append encoded payload (without type tag).
+
+    Preserves the original on-disk type for values read by `load_gguf_lora` (GGUFInt/GGUFFloat)
+    and for explicit numpy scalars (np.uint32, np.float64, ...); plain Python values fall back to
+    int32/uint64/int64 and float32.
+    """
+    explicit_t = getattr(v, "gguf_type", None)
+    if explicit_t is None and isinstance(v, np.generic):
+        explicit_t = _NP_TO_GGUF.get(np.dtype(type(v)))
+        if explicit_t is None:
+            raise TypeError(f"Unsupported numpy GGUF KV scalar type: {type(v)}")
+    if explicit_t is not None and explicit_t in SCALAR_FMT:
+        if explicit_t == 7:
+            val: Any = bool(v)
+        elif explicit_t in _FLOAT_TYPES:
+            val = float(v)
+        else:
+            val = int(v)
+        buf.extend(struct.pack(SCALAR_FMT[explicit_t], val))
+        return int(explicit_t)
     if isinstance(v, str):
         _wstr(buf, v)
         return 8
@@ -89,8 +149,12 @@ def _wkv(buf: bytearray, k: str, v: Any) -> None:
     if isinstance(v, (list, tuple)):
         buf.extend(struct.pack("<I", 9))
         if not v:
-            buf.extend(struct.pack("<IQ", 8, 0))
+            buf.extend(struct.pack("<IQ", int(getattr(v, "elem_type", 8)), 0))
             return
+        elem_t = getattr(v, "elem_type", None)
+        if elem_t is not None and elem_t in SCALAR_FMT:
+            v = [GGUFFloat(x, elem_t) if elem_t in _FLOAT_TYPES else
+                 (bool(x) if elem_t == 7 else GGUFInt(x, elem_t)) for x in v]
         first_payload = bytearray()
         et = _wval(first_payload, v[0])
         buf.extend(struct.pack("<IQ", et, len(v)))
@@ -215,33 +279,51 @@ def profile_adapter(path: Path) -> Dict[str, Any]:
         blk = parse_block_id(t)
         if B.ndim == 3:
             # MoE [n_exp, d_out, r] and [n_exp, r, d_in]
-            a_n = np.linalg.norm(A.reshape(A.shape[0], -1), axis=1)
-            b_n = np.linalg.norm(B.reshape(B.shape[0], -1), axis=1)
+            a_n = np.linalg.norm(A.reshape(A.shape[0], -1).astype(np.float64), axis=1)
+            b_n = np.linalg.norm(B.reshape(B.shape[0], -1).astype(np.float64), axis=1)
             eff = a_n * b_n
-            med = float(np.median(eff))
+            # Median over ACTIVE experts only: top-k sliced adapters zero most experts, which made the
+            # all-expert median 0 and every ratio Infinity (invalid JSON).
+            active = eff[np.isfinite(eff) & (eff > 0)]
+            med = float(np.median(active)) if active.size else 0.0
+
+            def _ratio(x: float, _med: float = med) -> float:
+                return round(float(x / _med), 2) if _med > 0 and np.isfinite(x) else 0.0
+
             top_idx = np.argsort(eff)[::-1][:5]
-            top_list = [(int(i), round(float(eff[i]), 4), round(float(eff[i] / max(med, 1e-12)), 2)) for i in top_idx]
-            if top_list[0][2] >= 1.35:
+            top_list = [(int(i), round(float(eff[i]), 4), _ratio(eff[i])) for i in top_idx]
+            if top_list and top_list[0][2] >= 1.35:
                 expert_outliers.append({"layer": blk, "target": t, "median": round(med, 4), "top5_exp_norm_ratio": top_list})
-            B_u = B[:, :, 0] / (np.linalg.norm(B[:, :, 0], axis=1, keepdims=True) + 1e-12)
-            _, _, vt = np.linalg.svd(B_u, full_matrices=False)
-            out_dirs.append(vt[0])
+            B0 = B[:, :, 0].astype(np.float64)
+            row_n = np.linalg.norm(B0, axis=1)
+            B_u = B0[row_n > 0] / row_n[row_n > 0][:, None]
+            if B_u.shape[0]:
+                _, _, vt = np.linalg.svd(B_u, full_matrices=False)
+                out_dirs.append(vt[0])
             layer_summary.append({
                 "layer": blk, "kind": "moe_ffn_down", "median_norm": round(med, 4),
-                "max_norm": round(float(eff.max()), 4), "max_over_med": round(float(eff.max() / med), 2),
-                "top_expert": int(top_idx[0]),
+                "max_norm": round(float(eff.max()), 4) if eff.size else 0.0,
+                "max_over_med": _ratio(float(eff.max())) if eff.size else 0.0,
+                "active_experts": int(active.size),
+                "top_expert": int(top_idx[0]) if top_idx.size else -1,
             })
         else:
-            eff = float(np.linalg.norm(A) * np.linalg.norm(B))
-            u, _, _ = np.linalg.svd(B, full_matrices=False)
-            if B.shape[0] == 2304:
+            eff = float(np.linalg.norm(A.astype(np.float64)) * np.linalg.norm(B.astype(np.float64)))
+            if float(np.linalg.norm(B)) > 0:
+                u, _, _ = np.linalg.svd(B.astype(np.float64), full_matrices=False)
                 out_dirs.append(u[:, 0])
             layer_summary.append({"layer": blk, "kind": "attn_output", "norm": round(eff, 4)})
 
-    M = np.vstack(out_dirs)
-    M = M / (np.linalg.norm(M, axis=1, keepdims=True) + 1e-12)
-    _, sv, _ = np.linalg.svd(M, full_matrices=False)
-    ev = (sv ** 2) / np.sum(sv ** 2)
+    # Cross-layer output-space subspace over directions sharing the dominant d_out (no hard-coded 2304).
+    ev = np.zeros(0)
+    if out_dirs:
+        dims = [d.shape[0] for d in out_dirs]
+        d_major = max(sorted(set(dims)), key=dims.count)
+        M = np.vstack([d for d in out_dirs if d.shape[0] == d_major])
+        M = M / (np.linalg.norm(M, axis=1, keepdims=True) + 1e-12)
+        _, sv, _ = np.linalg.svd(M, full_matrices=False)
+        tot = float(np.sum(sv ** 2))
+        ev = (sv ** 2) / tot if tot > 0 else np.zeros_like(sv)
 
     return {
         "path": str(path),
@@ -324,6 +406,26 @@ def compile_surgical_slice(
     }
 
 
+def lora_effective_factor(alpha: float, rank: int) -> float:
+    """llama.cpp LoRA scaling: delta = scale * (alpha / rank) * B A, or scale * B A when alpha == 0."""
+    return float(alpha) / float(rank) if alpha else 1.0
+
+
+def _nonnull_basis(b: np.ndarray, tol: float = 1e-10) -> np.ndarray:
+    """Orthonormal basis of col-span(b) via SVD, keeping only s > tol * s_max.
+
+    Unlike QR, a zero or rank-deficient `b` yields an empty / truncated basis, so it can never
+    project away arbitrary directions of the second adapter.
+    """
+    bd = np.asarray(b, dtype=np.float64)
+    if bd.size == 0:
+        return np.zeros((bd.shape[0], 0))
+    u, s, _ = np.linalg.svd(bd, full_matrices=False)
+    if s.size == 0 or not np.isfinite(s[0]) or s[0] <= 0.0:
+        return np.zeros((bd.shape[0], 0))
+    return u[:, s > tol * s[0]]
+
+
 def compose_orthogonal_loras(
     base_lora: Path,
     add_lora: Path,
@@ -335,10 +437,13 @@ def compose_orthogonal_loras(
     orthogonal complement (I - Q_1 Q_1^T) of `base_lora`'s output basis B_1.
     """
     kvs1, t1 = load_gguf_lora(base_lora)
-    _, t2 = load_gguf_lora(add_lora)
+    kvs2, t2 = load_gguf_lora(add_lora)
+    alpha1 = float(kvs1.get("adapter.lora.alpha", 0.0) or 0.0)
+    alpha2 = float(kvs2.get("adapter.lora.alpha", 0.0) or 0.0)
     targets = sorted({k.rsplit(".lora_", 1)[0] for k in set(t1) | set(t2)})
     merged: Dict[str, np.ndarray] = {}
     max_ortho_err = 0.0
+    max_rel_delta_err = 0.0
 
     for t in targets:
         a1, b1 = t1.get(t + ".lora_a"), t1.get(t + ".lora_b")
@@ -346,27 +451,60 @@ def compose_orthogonal_loras(
         if a1 is not None and a2 is None:
             merged[t + ".lora_a"], merged[t + ".lora_b"] = a1, b1
         elif a2 is not None and a1 is None:
-            merged[t + ".lora_a"], merged[t + ".lora_b"] = (a2 * add_scale).astype(np.float32), b2
+            # Composite file carries alpha1; keep this target's effective delta = add_scale * f(a2, r2) B2 A2.
+            r2 = int(b2.shape[-1])
+            g2 = add_scale * lora_effective_factor(alpha2, r2) / lora_effective_factor(alpha1, r2)
+            merged[t + ".lora_a"] = (a2.astype(np.float64) * g2).astype(np.float32)
+            merged[t + ".lora_b"] = b2
         elif a1 is not None and a2 is not None:
+            r1, r2 = int(b1.shape[-1]), int(b2.shape[-1])
+            f_c = lora_effective_factor(alpha1, r1 + r2)
+            # Rank-alpha re-scaling: concat rank r1+r2 under alpha1 would otherwise rescale BOTH deltas.
+            g1 = lora_effective_factor(alpha1, r1) / f_c                 # == (r1+r2)/r1 when alpha1 != 0
+            g2 = add_scale * lora_effective_factor(alpha2, r2) / f_c     # == add_scale*(a2/r2)*(r1+r2)/a1
             if b1.ndim == 2:
-                q1, _ = np.linalg.qr(b1.astype(np.float64))
-                b2_orth = b2.astype(np.float64) - q1 @ (q1.T @ b2.astype(np.float64))
-                max_ortho_err = max(max_ortho_err, float(np.max(np.abs(q1.T @ b2_orth))))
-                merged[t + ".lora_b"] = np.concatenate([b1, b2_orth.astype(np.float32)], axis=1)
-                merged[t + ".lora_a"] = np.concatenate([a1, (a2 * add_scale).astype(np.float32)], axis=0)
+                u1 = _nonnull_basis(b1)
+                b2d = b2.astype(np.float64)
+                b2_orth = b2d - u1 @ (u1.T @ b2d) if u1.shape[1] else b2d.copy()
+                if u1.shape[1]:
+                    max_ortho_err = max(max_ortho_err, float(np.max(np.abs(u1.T @ b2_orth))))
+                merged[t + ".lora_b"] = np.concatenate([b1.astype(np.float32), b2_orth.astype(np.float32)], axis=1)
+                merged[t + ".lora_a"] = np.concatenate(
+                    [(a1.astype(np.float64) * g1).astype(np.float32), (a2.astype(np.float64) * g2).astype(np.float32)], axis=0
+                )
             else:
-                # 3D MoE: [n_exp, d_out, r]
-                b2_orth = np.empty_like(b2, dtype=np.float32)
+                # 3D MoE: B [n_exp, d_out, r], A [n_exp, r, d_in]
+                b2_orth = np.empty(b2.shape, dtype=np.float32)
                 for e in range(b1.shape[0]):
-                    q1, _ = np.linalg.qr(b1[e].astype(np.float64))
-                    proj = b2[e].astype(np.float64) - q1 @ (q1.T @ b2[e].astype(np.float64))
-                    max_ortho_err = max(max_ortho_err, float(np.max(np.abs(q1.T @ proj))))
+                    u1 = _nonnull_basis(b1[e])
+                    b2e = b2[e].astype(np.float64)
+                    proj = b2e - u1 @ (u1.T @ b2e) if u1.shape[1] else b2e.copy()
+                    if u1.shape[1]:
+                        max_ortho_err = max(max_ortho_err, float(np.max(np.abs(u1.T @ proj))))
                     b2_orth[e] = proj.astype(np.float32)
-                merged[t + ".lora_b"] = np.concatenate([b1, b2_orth], axis=2)
-                merged[t + ".lora_a"] = np.concatenate([a1, (a2 * add_scale).astype(np.float32)], axis=1)
+                merged[t + ".lora_b"] = np.concatenate([b1.astype(np.float32), b2_orth], axis=2)
+                merged[t + ".lora_a"] = np.concatenate(
+                    [(a1.astype(np.float64) * g1).astype(np.float32), (a2.astype(np.float64) * g2).astype(np.float32)], axis=1
+                )
+            # Self-check: composed effective delta == f(a1,r1) B1 A1 + add_scale f(a2,r2) B2_orth A2.
+            B_c = merged[t + ".lora_b"].astype(np.float64)
+            A_c = merged[t + ".lora_a"].astype(np.float64)
+            got = f_c * (B_c @ A_c)
+            want = lora_effective_factor(alpha1, r1) * (b1.astype(np.float64) @ a1.astype(np.float64)) + (
+                add_scale * lora_effective_factor(alpha2, r2) * (B_c[..., r1:] @ a2.astype(np.float64))
+            )
+            denom = max(float(np.max(np.abs(want))), 1e-30)
+            max_rel_delta_err = max(max_rel_delta_err, float(np.max(np.abs(got - want))) / denom)
 
     write_gguf_lora(out_path, kvs1, merged)
-    return {"out_path": str(out_path), "n_tensors": len(merged), "max_ortho_err": max_ortho_err}
+    return {
+        "out_path": str(out_path),
+        "n_tensors": len(merged),
+        "max_ortho_err": max_ortho_err,
+        "max_rel_delta_err": max_rel_delta_err,
+        "alpha_base": alpha1,
+        "alpha_add": alpha2,
+    }
 
 
 def verify_adapter(lora_path: Path) -> Dict[str, Any]:

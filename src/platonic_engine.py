@@ -6,9 +6,11 @@ Implements:
    Closed-form scaled orthogonal Procrustes alignment z_B = s R (z_A - mu_A) + mu_B,
    with exact O(r) orthogonality and variance preservation (verified to <1e-12).
 2. PlatonicAuditMemory:
-   Persistent verified memory (JSONL) indexed in a shared SVD Platonic key subspace
-   (char/word n-gram -> SVD Platonic coordinates + optional Procrustes donor alignment)
-   to unlock dark memories via concept-key anchoring and compound verified facts across runs.
+   Persistent verified memory (JSONL). Retrieval is scored and gated on the RAW hashed
+   word/char-3gram unit vectors (cosine in the 512-d hashed space). The centered SVD
+   Platonic subspace is still built (`keys`, for donor alignment / diagnostics) but is NEVER
+   used for gating: with N records it has rank <= N-1, so ANY query projected into it gets a
+   spuriously high cosine (unrelated queries used to pass min_cos=0.18).
 3. Cross-depth LoopCD Contrast helper (arXiv:2610.02185):
    Uses Inkling-2-Mini's native reasoning_effort='none' vs 'high'/'max' to detect
    shallow-vs-deep disagreements and force targeted python_exec adjudication.
@@ -126,7 +128,8 @@ class PlatonicAuditMemory:
         self.records: List[Dict[str, Any]] = []
         self.basis: Optional[np.ndarray] = None  # [raw_dim, r]
         self.mu: Optional[np.ndarray] = None     # [1, raw_dim]
-        self.keys: Optional[np.ndarray] = None   # [N, r] unit-normalized Platonic keys
+        self.keys: Optional[np.ndarray] = None   # [N, r] unit-normalized Platonic keys (diagnostics only)
+        self.raw_keys: Optional[np.ndarray] = None  # [N, raw_dim] unit hashed vectors (used for scoring)
         self.load()
 
     def load(self) -> None:
@@ -162,11 +165,13 @@ class PlatonicAuditMemory:
             self.basis = None
             self.mu = None
             self.keys = None
+            self.raw_keys = None
             return
         X = np.vstack([
             _hashed_bow(f"{r.get('title', '')} {' '.join(r.get('tags', []))} {r.get('content', '')}", self.raw_dim)
             for r in self.records
         ])
+        self.raw_keys = X
         self.mu = X.mean(axis=0, keepdims=True)
         Xc = X - self.mu
         if len(self.records) >= 3:
@@ -181,15 +186,13 @@ class PlatonicAuditMemory:
         self.keys = Z / norms
 
     def query(self, text: str, top_k: int = 3, min_cos: float = 0.12) -> List[Tuple[float, Dict[str, Any]]]:
-        if not self.records or self.keys is None:
+        """Top-k records by RAW hashed-vector cosine, gated at `min_cos` (no centered-subspace inflation)."""
+        if not self.records or self.raw_keys is None:
             return []
-        q = _hashed_bow(text, self.raw_dim)[None, :]
-        if self.basis is not None and self.mu is not None:
-            qz = (q - self.mu) @ self.basis
-        else:
-            qz = q
-        qz = qz / (np.linalg.norm(qz) + 1e-12)
-        sims = (self.keys @ qz[0]).tolist()
+        q = _hashed_bow(text, self.raw_dim)
+        if float(np.linalg.norm(q)) <= 1e-12:
+            return []
+        sims = (self.raw_keys @ q).tolist()
         pairs = [(float(s), rec) for s, rec in zip(sims, self.records) if s >= min_cos]
         pairs.sort(key=lambda x: x[0], reverse=True)
         return pairs[:top_k]

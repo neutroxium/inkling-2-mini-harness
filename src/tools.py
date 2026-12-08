@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 from rag_kb import BM25KnowledgeBase
 
 MAX_TOOL_OUTPUT = 6000
+# Directory names that are never writable through `edit_file`, wherever they appear under the workspace.
+PROTECTED_DIR_NAMES = frozenset({".git", ".venv", "venv", "__pycache__", ".hg", ".svn"})
 
 
 def _clip(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
@@ -35,9 +37,16 @@ class AuditToolkit:
         kb: BM25KnowledgeBase,
         python_exe: Optional[str] = None,
         allow_network: bool = True,
+        protected_dirs: Optional[List[Path]] = None,
     ):
         self.workspace_root = Path(workspace_root).resolve()
         self.audit_roots: List[Path] = [self.workspace_root]
+        # `edit_file` is confined to workspace_root MINUS these subtrees (+ PROTECTED_DIR_NAMES anywhere).
+        self.protected_dirs: List[Path] = [self.workspace_root / "src"]
+        for d in protected_dirs or []:
+            pd = Path(d).resolve()
+            if pd != self.workspace_root and pd not in self.protected_dirs:
+                self.protected_dirs.append(pd)
         self.kb = kb
         self.python_exe = str(Path(python_exe).resolve()) if (python_exe and Path(python_exe).exists()) else sys.executable
         self.allow_network = allow_network
@@ -65,6 +74,29 @@ class AuditToolkit:
                 continue
         roots_str = ", ".join(str(r) for r in self.audit_roots)
         raise PermissionError(f"Path '{p}' is outside allowed audit roots: [{roots_str}]. Use /audit <dir> to add it.")
+
+    def _resolve_writable_path(self, raw_path: str) -> Path:
+        """Resolve an `edit_file` target. Writable ONLY inside workspace_root, never inside an added
+        --audit-dir (read-only evidence), the harness `src/` tree, or .git/.venv-style directories."""
+        p = Path(raw_path)
+        p = (self.workspace_root / p).resolve() if not p.is_absolute() else p.resolve()
+        try:
+            rel = p.relative_to(self.workspace_root)
+        except ValueError:
+            raise PermissionError(
+                f"edit_file refused: '{p}' is outside the writable workspace root '{self.workspace_root}'. "
+                "Added --audit-dir roots are read-only."
+            ) from None
+        for root in self.audit_roots[1:]:
+            if p == root or root in p.parents:
+                raise PermissionError(f"edit_file refused: '{p}' is inside read-only audit root '{root}'.")
+        for prot in self.protected_dirs:
+            if p == prot or prot in p.parents:
+                raise PermissionError(f"edit_file refused: '{p}' is inside protected directory '{prot}'.")
+        bad = [part for part in rel.parts[:-1] if part.lower() in PROTECTED_DIR_NAMES]
+        if bad:
+            raise PermissionError(f"edit_file refused: '{p}' is inside protected directory '{bad[0]}'.")
+        return p
 
     def tool_schemas(self) -> List[Dict[str, Any]]:
         tools = [
@@ -126,13 +158,14 @@ class AuditToolkit:
                 "function": {
                     "name": "edit_file",
                     "description": (
-                        "Surgically replace an exact substring in a file inside allowed audit/workspace roots. "
+                        "Surgically replace an exact substring in a file inside the writable workspace root "
+                        "(added --audit-dir roots, src/, .git/ and .venv/ are read-only). "
                         "For Python files, automatically runs an AST syntax check sensor and reports any SyntaxError immediately."
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "path": {"type": "string", "description": "Relative or absolute path within allowed roots."},
+                            "path": {"type": "string", "description": "Relative (to workspace root) or absolute path inside the workspace."},
                             "old_text": {"type": "string", "description": "Exact existing text to replace (must match uniquely)."},
                             "new_text": {"type": "string", "description": "Replacement text."},
                         },
@@ -367,19 +400,32 @@ class AuditToolkit:
     def _edit_file(self, raw_path: str, old_text: str, new_text: str) -> str:
         import ast
 
-        p = self._resolve_allowed_path(raw_path)
+        p = self._resolve_writable_path(raw_path)
         if not p.is_file():
             return f"ERROR: not a file: {p}"
         if not old_text:
             return "ERROR: old_text must be non-empty"
-        content = p.read_text(encoding="utf-8", errors="replace")
+        try:
+            # newline="" keeps CRLF/LF bytes exactly; strict UTF-8 refuses to corrupt non-UTF-8 files.
+            with open(p, "r", encoding="utf-8", errors="strict", newline="") as f:
+                content = f.read()
+        except UnicodeDecodeError as exc:
+            return f"ERROR: refusing to edit {p}: not valid UTF-8 ({exc.reason} at byte {exc.start})."
         count = content.count(old_text)
+        if count == 0 and "\r\n" in content and "\n" in old_text and "\r\n" not in old_text:
+            # Model sent LF text for a CRLF file: match and write with the file's own line endings.
+            crlf_old = old_text.replace("\n", "\r\n")
+            if content.count(crlf_old):
+                old_text = crlf_old
+                new_text = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+                count = content.count(old_text)
         if count == 0:
             return f"ERROR: old_text not found in {p}. Re-read the exact lines with read_file."
         if count > 1:
             return f"ERROR: old_text matched {count} times in {p}; include more surrounding context to make it unique."
         updated = content.replace(old_text, new_text, 1)
-        p.write_text(updated, encoding="utf-8")
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(updated)
         msg = f"OK: edited {p} ({len(content)} -> {len(updated)} chars)."
         if p.suffix.lower() == ".py":
             try:

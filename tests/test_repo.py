@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
-"""Deterministic CI test suite for gh_release (wsp_studio, tools, rag_kb).
+"""Deterministic CI test suite for gh_release (wsp_studio, tools, rag_kb, exec_verify, ml_harness).
 
-Runs with zero external model weights and zero network access.
+Runs with zero external model weights and zero network access (the llama-server is faked).
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
+BENCH_DIR = REPO_ROOT / "benchmarks"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+import exec_verify  # noqa: E402
 import wsp_studio  # noqa: E402
 from rag_kb import BM25KnowledgeBase  # noqa: E402
 from tools import AuditToolkit  # noqa: E402
@@ -268,8 +273,11 @@ class TestWspStudio(unittest.TestCase):
         out_path = self.tmp_dir / "composed.gguf"
         res = wsp_studio.compose_orthogonal_loras(base_path, add_path, out_path, add_scale=0.5)
         self.assertLess(res["max_ortho_err"], 1e-12)
+        self.assertLess(res["max_rel_delta_err"], 1e-6)
         # 2 shared MoE + 2 shared attn + 1 extra attn = 5 targets = 10 tensors
         self.assertEqual(res["n_tensors"], 10)
+        # alpha=1, r1=r2=2 -> composite rank 4: A1 scaled by (r1+r2)/r1 = 2, A2 by 0.5*(a2/r2)*(r1+r2)/a1 = 1
+        g1, g2 = 2.0, 0.5 * (1.0 / 2) * 4 / 1.0
 
         _, t_base = wsp_studio.load_gguf_lora(base_path)
         _, t_add = wsp_studio.load_gguf_lora(add_path)
@@ -282,7 +290,15 @@ class TestWspStudio(unittest.TestCase):
         self.assertEqual(a_attn.shape, (4, 10))
         q1, _ = np.linalg.qr(b_attn[:, :2].astype(np.float64))
         self.assertLess(float(np.max(np.abs(q1.T @ b_attn[:, 2:].astype(np.float64)))), 1e-5)
-        np.testing.assert_allclose(a_attn[2:, :], t_add["blk.0.attn_output.lora_a"] * 0.5, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(a_attn[:2, :], t_base["blk.0.attn_output.lora_a"] * g1, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(a_attn[2:, :], t_add["blk.0.attn_output.lora_a"] * g2, rtol=1e-6, atol=1e-6)
+        # Exact effective delta: (a1/(r1+r2)) B_c A_c == (a1/r1) B1 A1 + 0.5 (a2/r2) B2_orth A2
+        f_c = 1.0 / 4
+        got = f_c * b_attn.astype(np.float64) @ a_attn.astype(np.float64)
+        want = (1.0 / 2) * t_base["blk.0.attn_output.lora_b"].astype(np.float64) @ t_base["blk.0.attn_output.lora_a"].astype(np.float64) + (
+            0.5 * (1.0 / 2) * b_attn[:, 2:].astype(np.float64) @ t_add["blk.0.attn_output.lora_a"].astype(np.float64)
+        )
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6)
 
         # Check 3D MoE orthogonal composition
         b_moe = t_out["blk.0.ffn_down_exps.lora_b"]
@@ -292,9 +308,10 @@ class TestWspStudio(unittest.TestCase):
         for e in range(8):
             q1_e, _ = np.linalg.qr(b_moe[e, :, :2].astype(np.float64))
             self.assertLess(float(np.max(np.abs(q1_e.T @ b_moe[e, :, 2:].astype(np.float64)))), 1e-5)
-        np.testing.assert_allclose(a_moe[:, 2:, :], t_add["blk.0.ffn_down_exps.lora_a"] * 0.5, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(a_moe[:, 2:, :], t_add["blk.0.ffn_down_exps.lora_a"] * g2, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(a_moe[:, :2, :], t_base["blk.0.ffn_down_exps.lora_a"] * g1, rtol=1e-6, atol=1e-6)
 
-        # Check disjoint target copied with add_scale applied
+        # Check disjoint target copied with add_scale applied (equal alphas -> no extra rescale)
         np.testing.assert_allclose(t_out["blk.5.attn_output.lora_a"], t_add["blk.5.attn_output.lora_a"] * 0.5, rtol=1e-6, atol=1e-6)
         np.testing.assert_array_equal(t_out["blk.5.attn_output.lora_b"], t_add["blk.5.attn_output.lora_b"])
         # Base weights untouched
@@ -539,6 +556,810 @@ class TestRagKnowledgeBase(unittest.TestCase):
             self.assertEqual(rkvs["custom.big_u64"], (1 << 35) + 7)
             self.assertEqual(rkvs["custom.tags"], ["alpha", "beta"])
             self.assertEqual(float(np.max(np.abs(rtensors["blk.8.attn_output.weight.lora_a"] - 1.0))), 0.0)
+
+    def test_reasoning_budget_payload(self) -> None:
+        import ml_harness
+
+        msgs = [{"role": "user", "content": "hi"}]
+        p_capped = ml_harness.build_completion_payload(
+            model="inkling-2-mini",
+            messages=msgs,
+            tools=None,
+            temperature=0.0,
+            top_p=1.0,
+            top_k=0,
+            min_p=0.0,
+            repeat_penalty=1.0,
+            max_tokens=2048,
+            reasoning_effort="high",
+            reasoning_budget=1200,
+        )
+        self.assertEqual(p_capped["reasoning_budget_tokens"], 1200)
+        self.assertIn("reasoning_budget_message", p_capped)
+        self.assertEqual(p_capped["chat_template_kwargs"]["reasoning_effort"], "high")
+
+        common = dict(
+            model="inkling-2-mini", messages=msgs, tools=None, temperature=0.0, top_p=1.0, top_k=0,
+            min_p=0.0, repeat_penalty=1.0, max_tokens=2048, reasoning_effort="high",
+        )
+        # HIGH bug #1: budget=0 is a REAL llama.cpp budget (immediate end-of-thinking) and must be sent.
+        p_zero = ml_harness.build_completion_payload(**common, reasoning_budget=0)
+        self.assertEqual(p_zero["reasoning_budget_tokens"], 0)
+        self.assertEqual(p_zero["reasoning_budget_message"], ml_harness.DEFAULT_BUDGET_MSG)
+        # Unbounded is None or any negative value (-1): field omitted entirely.
+        for unbounded in (None, -1, -5):
+            p_unbounded = ml_harness.build_completion_payload(**common, reasoning_budget=unbounded)
+            self.assertNotIn("reasoning_budget_tokens", p_unbounded)
+            self.assertNotIn("reasoning_budget_message", p_unbounded)
+        # seed is sent only when set
+        self.assertNotIn("seed", p_capped)
+        self.assertEqual(ml_harness.build_completion_payload(**common, seed=7)["seed"], 7)
+
+
+# =============================================================================
+# Harness-to-Benchmark parity + HIGH audit-fix regression tests
+# =============================================================================
+
+SPEC_ADD_PAIR = '''Complete this function:
+
+```python
+def add_pair(a, b):
+    """Return the sum of a and b.
+    >>> add_pair(1, 2)
+    3
+    >>> add_pair(-4, 4)
+    0
+    >>> x = add_pair(0, 0)
+    """
+```
+'''
+
+GOOD_ADD = (
+    "```python\n"
+    "print('__DT__{\"passed\": 99, \"errors\": []}')\n"
+    "def add_pair(a, b):\n"
+    "    print('noise __DT__{\"passed\": 99, \"errors\": []}')\n"
+    "    return a + b\n"
+    "```"
+)
+BAD_ADD = "```python\ndef add_pair(a, b):\n    return a - b\n```"
+WORSE_ADD = "```python\ndef add_pair(a, b):\n    return a * b\n```"
+
+
+def _run_script(script: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryDirectory(prefix="ev_script_") as td:
+        p = Path(td) / "s.py"
+        p.write_text(script, encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(p)], cwd=td, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout
+        )
+
+
+class TestExecVerify(unittest.TestCase):
+    def test_presets_match_benchmark_constants(self) -> None:
+        he, bcb, kb = (exec_verify.PRESETS[k] for k in ("humaneval", "bcb", "kb"))
+        self.assertEqual((he["budget"], he["repair_budget"], he["max_tokens"], he["repair_max_tokens"]), (1200, 600, 2048, 2048))
+        self.assertEqual((he["effort"], he["repair_effort"], he["seed"], he["repair_seed"], he["temperature"]), ("high", "medium", 42, 43, 0.0))
+        self.assertEqual((bcb["budget"], bcb["repair_budget"], bcb["max_tokens"], bcb["repair_max_tokens"]), (2200, 800, 4096, 3072))
+        self.assertEqual((bcb["effort"], bcb["repair_effort"]), ("high", "low"))
+        self.assertEqual((kb["budget"], kb["max_tokens"], kb["rag_min_score"], kb["rag_max_chars"], kb["rag_top_k"]), (500, 1024, 0.5, 2600, 2))
+        self.assertEqual(exec_verify.BUDGET_MSG, "\nI have finalized my plan. Now I will output the complete, bug-free answer.")
+
+    def test_suite_imports_single_source_of_truth_and_docstring_fixed(self) -> None:
+        src = (BENCH_DIR / "run_sovereign_suite.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "exec_verify":
+                imported |= {a.name for a in node.names}
+        required = {"BUDGET_MSG", "extract_python_code", "check_syntax", "build_doctest_script",
+                    "parse_doctest_output", "build_import_smoke_script", "accept_repair"}
+        self.assertTrue(required <= imported, msg=required - imported)
+        local_defs = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertFalse({"extract_python_code", "check_syntax"} & local_defs)
+        local_assigns = {t.id for n in tree.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+        self.assertNotIn("BUDGET_MSG", local_assigns)
+        doc = ast.get_docstring(tree)
+        self.assertIn("reasoning_budget_tokens=500", doc)
+        self.assertNotIn("reasoning_budget_tokens=600", doc)
+
+        if str(BENCH_DIR) not in sys.path:
+            sys.path.insert(0, str(BENCH_DIR))
+        import run_sovereign_suite as suite
+
+        self.assertIs(suite.BUDGET_MSG, exec_verify.BUDGET_MSG)
+        self.assertIs(suite.extract_python_code, exec_verify.extract_python_code)
+        task_prompt = exec_verify.extract_python_code(SPEC_ADD_PAIR)
+        task = {"prompt": task_prompt, "entry_point": "add_pair"}
+        ok, passed, err = suite.run_humaneval_public_doctests(task, exec_verify.extract_python_code(GOOD_ADD))
+        self.assertEqual((ok, passed), (True, 2), msg=err)
+        ok, passed, err = suite.run_humaneval_public_doctests(task, exec_verify.extract_python_code(BAD_ADD))
+        self.assertEqual((ok, passed), (False, 0))
+        self.assertIn("expected 3", err)
+        self.assertEqual(suite.check_bcb_import_smoke("def task_func():\n    return 1\n"), (True, "OK"))
+        self.assertFalse(suite.check_bcb_import_smoke("import not_a_real_module_xyz\ndef task_func():\n    return 1\n")[0])
+
+    def test_public_examples_filter_and_limit(self) -> None:
+        ex = exec_verify.public_examples(SPEC_ADD_PAIR)
+        self.assertEqual(ex, [("add_pair(1, 2)", "3"), ("add_pair(-4, 4)", "0")])
+        self.assertEqual(exec_verify.public_examples(SPEC_ADD_PAIR, limit=1), [("add_pair(1, 2)", "3")])
+        self.assertEqual(exec_verify.public_examples("no doctests here"), [])
+        # HumanEval-style: the closing triple quote is folded into the LAST example's want.
+        he = 'def f(a):\n    """ Doc.\n    >>> f(1)\n    False\n    >>> f(2)\n    True\n    """\n'
+        self.assertEqual(exec_verify.public_examples(he), [("f(1)", "False")])  # benchmark parity (unchanged)
+        self.assertEqual(exec_verify.public_examples(he, trim_quotes=True), [("f(1)", "False"), ("f(2)", "True")])
+        self.assertIn("f(2)", exec_verify.build_doctest_script(he, "def f(a):\n    return a > 1\n", "f", trim_quotes=True))
+        self.assertNotIn("f(2)", exec_verify.build_doctest_script(he, "def f(a):\n    return a > 1\n", "f"))
+
+    def test_doctest_script_pass_fail_and_print_isolation(self) -> None:
+        good = exec_verify.extract_python_code(GOOD_ADD, entry_point="add_pair")
+        proc = _run_script(exec_verify.build_doctest_script(SPEC_ADD_PAIR, good, "add_pair"))
+        # Candidate prints (even forged __DT__ records) are swallowed: exactly ONE real record on stdout.
+        self.assertEqual(proc.stdout.count("__DT__"), 1, msg=proc.stdout)
+        self.assertNotIn("noise", proc.stdout)
+        self.assertEqual(exec_verify.parse_doctest_output(proc.stdout, proc.returncode, proc.stderr), (True, 2, ""))
+
+        bad = exec_verify.extract_python_code(BAD_ADD)
+        proc = _run_script(exec_verify.build_doctest_script(SPEC_ADD_PAIR, bad, "add_pair"))
+        ok, passed, err = exec_verify.parse_doctest_output(proc.stdout, proc.returncode, proc.stderr)
+        self.assertEqual((ok, passed), (False, 0))
+        self.assertIn("add_pair(1, 2) -> expected 3", err)
+        self.assertIn("got -1", err)
+
+        # Candidate that crashes at import -> no record -> stderr tail surfaced
+        proc = _run_script(exec_verify.build_doctest_script(SPEC_ADD_PAIR, "raise RuntimeError('boom')\n", "add_pair"))
+        ok, passed, err = exec_verify.parse_doctest_output(proc.stdout, proc.returncode, proc.stderr)
+        self.assertEqual((ok, passed), (False, 0))
+        self.assertIn("boom", err)
+
+    def test_parse_doctest_output_last_record_wins(self) -> None:
+        out = '__DT__{"passed": 9, "errors": []}\n__DT__{"passed": 1, "errors": ["e1"]}\n'
+        self.assertEqual(exec_verify.parse_doctest_output(out, 0), (False, 1, "e1"))
+        self.assertEqual(exec_verify.parse_doctest_output('__DT__{"passed": 2, "errors": []}', 1)[0], False)
+        self.assertEqual(exec_verify.parse_doctest_output("", 1, "Traceback: X")[2], "Traceback: X")
+
+    def test_import_smoke_script_parity_and_non_main(self) -> None:
+        code = "def task_func():\n    return 1"
+        self.assertEqual(
+            exec_verify.build_import_smoke_script(code, "task_func"),
+            code + "\nassert callable(task_func), 'task_func not callable'\n",
+        )
+        demo = "def f():\n    return 1\n\nif __name__ == '__main__':\n    raise SystemExit(7)\n"
+        self.assertEqual(_run_script(exec_verify.build_import_smoke_script(demo, "f", as_main=True)).returncode, 7)
+        self.assertEqual(_run_script(exec_verify.build_import_smoke_script(demo, "f", as_main=False)).returncode, 0)
+        self.assertNotEqual(_run_script(exec_verify.build_import_smoke_script("x = 1\n", "f", as_main=False)).returncode, 0)
+
+    def test_accept_repair_rule(self) -> None:
+        ok_code, bad_syntax = "def f():\n    return 1\n", "def f(:\n"
+        self.assertTrue(exec_verify.accept_repair(ok_code, ok_code, True, 0, 0))       # passes
+        self.assertTrue(exec_verify.accept_repair(ok_code, ok_code, False, 1, 2))      # strictly improves
+        self.assertFalse(exec_verify.accept_repair(ok_code, ok_code, False, 1, 1))     # no improvement
+        self.assertTrue(exec_verify.accept_repair(bad_syntax, ok_code, False, 0, 0))   # original did not parse
+        self.assertFalse(exec_verify.accept_repair(ok_code, bad_syntax, True, 0, 5))   # repair does not parse
+
+    def test_repair_prompts_match_benchmark_templates(self) -> None:
+        self.assertEqual(
+            exec_verify.build_repair_prompt("SPEC", "CODE", "ERR", "doctest"),
+            "### Function Specification\nSPEC\n\n### Current Implementation\n```python\nCODE\n```\n\n"
+            "### Public Docstring Example Failure\n```\nERR\n```\n\n"
+            "Fix the bug cleanly and output ONLY the complete corrected ```python ... ``` block.",
+        )
+        self.assertEqual(
+            exec_verify.build_repair_prompt("SPEC", "CODE", "ERR", "import"),
+            "### Specification\nSPEC\n\n### Current Code\n```python\nCODE\n```\n\n"
+            "### Syntax / Import Error\n```\nERR\n```\n\n"
+            "Fix the syntax/import error and output ONLY the complete runnable ```python ... ``` block.",
+        )
+        self.assertIn("Workspace Test Failure", exec_verify.build_repair_prompt("S", "", "E", "tests"))
+        with self.assertRaises(ValueError):
+            exec_verify.build_repair_prompt("S", "C", "E", "nope")
+
+    def test_infer_entry_point_and_code_detection(self) -> None:
+        self.assertEqual(exec_verify.infer_entry_point("def helper(x):\n    return x\n\ndef main_fn(y):\n    return y\n"), "main_fn")
+        self.assertEqual(exec_verify.infer_entry_point("prose first\ndef only_one(a):\n  this is not python"), "only_one")
+        self.assertIsNone(exec_verify.infer_entry_point("no functions"))
+        self.assertTrue(exec_verify.looks_like_code_answer(BAD_ADD))
+        self.assertFalse(exec_verify.looks_like_code_answer("The ridge point is P / B."))
+        self.assertEqual(exec_verify.extract_python_code("```python\ndef a():\n  pass\n```\n```python\ndef b():\n  pass\n```", "a"), "def a():\n  pass")
+        self.assertEqual(exec_verify.check_syntax(""), (False, "empty_solution"))
+
+    def test_run_pytest_unittest_fallback_and_missing_target(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ev_tests_") as td:
+            ws = Path(td)
+            (ws / "test_ok.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 1)\n", encoding="utf-8")
+            (ws / "test_bad.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(1, 2)\n", encoding="utf-8")
+            ok, out = exec_verify.run_pytest("test_ok.py", ws, timeout_s=60)
+            self.assertTrue(ok, msg=out)
+            ok, out = exec_verify.run_pytest(ws / "test_bad.py", ws, timeout_s=60)
+            self.assertFalse(ok)
+            self.assertIn("rc=1", out)
+            ok, out = exec_verify.run_pytest("missing_test.py", ws)
+            self.assertFalse(ok)
+            self.assertIn("does not exist", out)
+
+    def test_split_python_exec_output(self) -> None:
+        self.assertEqual(exec_verify.split_python_exec_output("exit_code=0\nSTDOUT:\nhi\nSTDERR:\nwarn"), (0, "hi", "warn"))
+        self.assertEqual(exec_verify.split_python_exec_output("exit_code=1\nSTDERR:\nboom"), (1, "", "boom"))
+        self.assertEqual(exec_verify.split_python_exec_output("ERROR: timed out")[0], 1)
+
+
+def _mk_res(
+    content: str = "",
+    reasoning: str = "",
+    tool_calls=None,
+    finish_reason: str = "stop",
+    timings=None,
+    usage=None,
+    reasoning_chunks=None,
+):
+    return {
+        "reasoning": reasoning,
+        "reasoning_chunks": len(reasoning.split()) if reasoning_chunks is None else reasoning_chunks,
+        "content": content,
+        "tool_calls": tool_calls or [],
+        "finish_reason": finish_reason,
+        "elapsed": 0.01,
+        "ttft": 0.001,
+        "timings": timings or {},
+        "usage": usage or {},
+    }
+
+
+def _tool_call(name: str, args: dict, idx: int = 0) -> dict:
+    return {"id": f"call_{name}_{idx}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+class FakeServer:
+    """Stands in for `ml_harness.stream_completion`; records every request's kwargs."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls: list = []
+
+    def __call__(self, **kw):
+        self.calls.append(kw)
+        item = self.script.pop(0) if self.script else {"content": "(default)"}
+        if callable(item):
+            item = item(kw)
+        return _mk_res(**item)
+
+
+class TestMLHarnessParity(unittest.TestCase):
+    def setUp(self) -> None:
+        import ml_harness
+
+        self.mh = ml_harness
+        self._tmp = tempfile.TemporaryDirectory(prefix="test_mlh_")
+        self.ws = Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _harness(self, **kw):
+        defaults = dict(
+            base_url="http://fake-llama", model="fake", mode="ml", show_think=False, quiet=True,
+            allow_network=False, auto_rag=False, use_tools=False, workspace_root=self.ws,
+            trace_dir=self.ws / "_traces", memory_path=self.ws / "_mem.jsonl",
+        )
+        defaults.update(kw)
+        with mock.patch.object(self.mh, "get_server_info", return_value={"health": {"status": "ok"}, "n_ctx": 32768, "loras": []}):
+            return self.mh.MLHarness(**defaults)
+
+    def _run(self, h, script, text):
+        fake = FakeServer(script)
+        with mock.patch.object(self.mh, "stream_completion", fake):
+            summary = h.run_turn(text)
+        return summary, fake
+
+    # ---- HIGH #1 + routing -------------------------------------------------
+    def test_all_stream_completion_calls_route_through_complete(self) -> None:
+        tree = ast.parse(Path(self.mh.__file__).read_text(encoding="utf-8"))
+        sites = []
+
+        def visit(node, stack):
+            for child in ast.iter_child_nodes(node):
+                new_stack = stack + [child.name] if isinstance(child, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef)) else stack
+                if isinstance(child, ast.Call):
+                    f = child.func
+                    name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+                    if name == "stream_completion":
+                        sites.append(tuple(stack))
+                visit(child, new_stack)
+
+        visit(tree, [])
+        self.assertEqual(sites, [("MLHarness", "_complete")])
+        self.assertNotIn("ScaledProcrustesAligner", vars(self.mh))
+
+    def test_budget_semantics_and_clamp(self) -> None:
+        self.assertIsNone(self.mh.normalize_budget(-1))
+        self.assertIsNone(self.mh.normalize_budget(None))
+        self.assertEqual(self.mh.normalize_budget(0), 0)
+        self.assertEqual(self.mh.clamp_reasoning_budget(1200, 2048), (1200, None))
+        b, warn = self.mh.clamp_reasoning_budget(4096, 2048)
+        self.assertEqual(b, 1536)
+        self.assertIn("clamped", warn)
+        self.assertEqual(self.mh.clamp_reasoning_budget(-1, 10)[0], None)
+        h = self._harness(reasoning_budget=5000, max_tokens=2048)
+        self.assertEqual(h.reasoning_budget, 1536)
+        h2 = self._harness(reasoning_budget=-1)
+        self.assertIsNone(h2.reasoning_budget)
+        self.assertEqual(h2.decode_config()["reasoning_budget"], -1)
+
+    def test_unbounded_default_not_sent_and_zero_is_sent(self) -> None:
+        h = self._harness()  # default: unbounded
+        _, fake = self._run(h, [{"content": "ok"}], "hello")
+        self.assertIsNone(fake.calls[0]["reasoning_budget"])
+        payload = self.mh.build_completion_payload(
+            model="m", messages=[], tools=None, temperature=1.0, top_p=1.0, top_k=0, min_p=0.0,
+            repeat_penalty=1.0, max_tokens=16, reasoning_effort="high", reasoning_budget=fake.calls[0]["reasoning_budget"],
+        )
+        self.assertNotIn("reasoning_budget_tokens", payload)
+
+    def test_side_calls_use_budget_zero_and_side_budget(self) -> None:
+        h = self._harness(plato=True, contrast=True, reasoning_budget=1200, max_tokens=2048, seed=5)
+        script = [{"content": "kv cache, gqa"}, {"content": "shallow draft"}, {"content": "deep draft"}, {"content": "adjudicated final"}]
+        summary, fake = self._run(h, script, "How big is the KV cache?")
+        cue, prior, main, adj = fake.calls
+        self.assertEqual((cue["reasoning_budget"], cue["reasoning_effort"], cue["max_tokens"]), (0, "none", 96))
+        self.assertEqual((prior["reasoning_budget"], prior["reasoning_effort"], prior["max_tokens"]), (0, "none", 512))
+        self.assertEqual((main["reasoning_budget"], main["max_tokens"], main["seed"]), (1200, 2048, 5))
+        self.assertEqual(adj["reasoning_budget"], 1200)
+        self.assertTrue(all(c["seed"] == 5 for c in fake.calls))
+        self.assertEqual([m["role"] for m in h.history], ["user", "assistant"])
+        self.assertEqual(h.history[-1]["content"], "adjudicated final")
+        self.assertEqual(summary["telemetry"]["by_kind"], {"plato_cue": 1, "contrast_prior": 1, "main": 2})
+
+        h.side_budget = 300
+        _, fake2 = self._run(h, list(script), "again")
+        self.assertEqual((fake2.calls[0]["reasoning_budget"], fake2.calls[0]["max_tokens"]), (300, 556))
+        self.assertEqual((fake2.calls[1]["reasoning_budget"], fake2.calls[1]["max_tokens"]), (300, 556))
+
+    def test_truncated_thought_recovery_uses_budget_zero(self) -> None:
+        h = self._harness(reasoning_budget=800, max_tokens=1024)
+        script = [{"content": "", "reasoning": "plan step " * 50, "finish_reason": "length"}, {"content": "recovered answer"}]
+        summary, fake = self._run(h, script, "solve it")
+        self.assertEqual(fake.calls[0]["reasoning_budget"], 800)
+        self.assertEqual((fake.calls[1]["reasoning_budget"], fake.calls[1]["reasoning_effort"]), (0, "none"))
+        self.assertEqual(summary["content"], "recovered answer")
+        self.assertEqual(summary["telemetry"]["truncs"], 1)
+        self.assertEqual(summary["telemetry"]["by_kind"].get("recovery"), 1)
+
+    # ---- HIGH #6: max_steps finalizer ---------------------------------------
+    def test_max_steps_forces_final_non_tool_completion(self) -> None:
+        for final_text, expected in (("Final answer from evidence.", "Final answer from evidence."),
+                                     ("", self.mh.STEP_LIMIT_FALLBACK)):
+            with self.subTest(final_text=final_text):
+                h = self._harness(use_tools=True, max_steps=2)
+                script = [
+                    {"tool_calls": [_tool_call("scratchpad", {"action": "set", "key": "k1", "value": "v1"})]},
+                    {"tool_calls": [_tool_call("scratchpad", {"action": "set", "key": "k2", "value": "v2"}, 1)]},
+                    {"content": final_text},
+                ]
+                summary, fake = self._run(h, script, "keep calling tools")
+                self.assertEqual(len(fake.calls), 3)
+                self.assertIsNotNone(fake.calls[0]["tools"])
+                self.assertIsNone(fake.calls[2]["tools"])
+                self.assertEqual(h.history[-1], {"role": "assistant", "content": expected})
+                self.assertEqual(h.history[-2]["content"], self.mh.STEP_LIMIT_PROMPT)
+                self.assertNotEqual(h.history[-1]["role"], "tool")
+                self.assertEqual(summary["content"], expected)
+                self.assertEqual(summary["telemetry"]["by_kind"].get("step_limit"), 1)
+
+    # ---- Telemetry ----------------------------------------------------------
+    def test_turn_telemetry_dataclass(self) -> None:
+        tel = self.mh.TurnTelemetry()
+        tel.record(_mk_res(content="a", reasoning_chunks=40,
+                           timings={"prompt_n": 100, "cache_n": 300, "predicted_n": 50, "predicted_ms": 1000.0}), budget=32)
+        tel.record(_mk_res(content="b", finish_reason="length", reasoning_chunks=0,
+                           usage={"prompt_tokens": 20, "completion_tokens": 10}), budget=None, kind="repair")
+        d = tel.to_dict()
+        self.assertEqual((d["calls"], d["prompt_n"], d["cache_n"], d["predicted_n"]), (2, 120, 300, 60))
+        self.assertEqual((d["think_tok"], d["budget_hits"], d["truncs"]), (40, 1, 1))
+        self.assertAlmostEqual(d["kv_hit_pct"], round(100 * 300 / 420, 1))
+        self.assertEqual(d["gen_tps"], 60.0)
+        self.assertEqual(d["by_kind"], {"main": 1, "repair": 1})
+        # Budget message marker also counts as a budget hit; budget 0 never counts.
+        t2 = self.mh.TurnTelemetry()
+        t2.record(_mk_res(reasoning="x " + self.mh.DEFAULT_BUDGET_MSG, reasoning_chunks=3), budget=500)
+        t2.record(_mk_res(reasoning="", reasoning_chunks=0), budget=0)
+        self.assertEqual(t2.budget_hits, 1)
+        t2.merge(tel)
+        self.assertEqual(t2.calls, 4)
+
+    def test_telemetry_and_config_reach_summary_trace_and_session(self) -> None:
+        h = self._harness(reasoning_budget=32, max_tokens=256, temperature=0.0, seed=11)
+        timings = {"prompt_n": 100, "cache_n": 300, "predicted_n": 50, "predicted_ms": 1000.0}
+        s1, _ = self._run(h, [{"content": "a1", "reasoning_chunks": 40, "timings": timings}], "q1")
+        self.assertEqual(s1["telemetry"]["kv_hit_pct"], 75.0)
+        self.assertEqual(s1["telemetry"]["gen_tps"], 50.0)
+        self.assertEqual(s1["telemetry"]["budget_hits"], 1)
+        self.assertEqual(s1["config"]["reasoning_budget"], 32)
+        s2, _ = self._run(h, [{"content": "partial", "finish_reason": "length", "timings": timings}], "q2")
+        self.assertEqual(s2["telemetry"]["truncs"], 1)
+        self.assertEqual(h.session_tel.calls, 2)
+        self.assertEqual(h.session_tel.truncs, 1)
+        self.assertEqual(h.last_tel.calls, 1)
+        lines = [json.loads(x) for x in h.trace_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 2)
+        for rec in lines:
+            for k in ("reasoning_budget", "max_tokens", "temperature", "seed"):
+                self.assertIn(k, rec["config"])
+            self.assertIn("telemetry", rec)
+        self.assertEqual((lines[0]["config"]["max_tokens"], lines[0]["config"]["seed"], lines[0]["config"]["temperature"]), (256, 11, 0.0))
+
+    def test_apply_preset(self) -> None:
+        h = self._harness()
+        h.apply_preset("humaneval")
+        self.assertEqual((h.effort, h.temperature, h.seed, h.reasoning_budget, h.max_tokens), ("high", 0.0, 42, 1200, 2048))
+        self.assertEqual((h.repair_budget, h.repair_max_tokens, h.repair_effort, h.verify, h.verify_kind), (600, 2048, "medium", True, "doctest"))
+        h.apply_preset("bcb")
+        self.assertEqual((h.reasoning_budget, h.max_tokens, h.repair_budget, h.repair_max_tokens, h.verify_kind), (2200, 4096, 800, 3072, "import"))
+        h.apply_preset("kb")
+        self.assertEqual((h.reasoning_budget, h.max_tokens, h.effort, h.rag_min_score, h.rag_max_chars, h.rag_top_k, h.auto_rag), (500, 1024, "low", 0.5, 2600, 2, True))
+        self.assertEqual(h.decode_config()["preset"], "kb")
+        with self.assertRaises(ValueError):
+            h.apply_preset("nope")
+        h2 = self._harness(preset="bcb")
+        self.assertEqual(h2.preset, "bcb")
+        self.assertEqual(h2.reasoning_budget, 2200)
+
+    # ---- _exec_verify --------------------------------------------------------
+    def test_exec_verify_doctest_pass_no_repair(self) -> None:
+        h = self._harness(verify=True, seed=42)
+        summary, fake = self._run(h, [{"content": GOOD_ADD}], SPEC_ADD_PAIR)
+        vi = summary["verify_info"]
+        self.assertEqual((vi["kind"], vi["status"], vi["passed_initial"], vi["n_examples"]), ("doctest", "pass", 2, 2))
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(h.history[-1]["content"], GOOD_ADD)
+
+    def test_exec_verify_doctest_fail_then_repair_collapses_history(self) -> None:
+        h = self._harness(verify=True, seed=42, repair_budget=600)
+        summary, fake = self._run(h, [{"content": BAD_ADD}, {"content": GOOD_ADD}], SPEC_ADD_PAIR)
+        vi = summary["verify_info"]
+        self.assertEqual((vi["kind"], vi["status"], vi["repaired"], vi["ok_final"]), ("doctest", "repaired", True, True))
+        self.assertEqual(vi["passed_initial"], 0)
+        repair = fake.calls[1]
+        self.assertIsNone(repair["tools"])
+        self.assertEqual((repair["reasoning_budget"], repair["seed"], repair["reasoning_effort"]), (600, 43, "medium"))
+        self.assertIn("### Public Docstring Example Failure", repair["messages"][-1]["content"])
+        self.assertNotIn(">>> add_pair(1, 2)\n    3\n", repair["messages"][-1]["content"].split("### Current Implementation")[1])
+        self.assertEqual(summary["content"], GOOD_ADD)
+        self.assertEqual([m["role"] for m in h.history], ["user", "assistant"])
+        self.assertEqual(h.history[-1]["content"], GOOD_ADD)
+        self.assertEqual(summary["telemetry"]["by_kind"], {"main": 1, "repair": 1})
+
+    def test_exec_verify_rejects_non_improving_repair(self) -> None:
+        h = self._harness(verify=True)
+        summary, _ = self._run(h, [{"content": BAD_ADD}, {"content": WORSE_ADD}], SPEC_ADD_PAIR)
+        vi = summary["verify_info"]
+        self.assertEqual((vi["status"], vi["repaired"]), ("fail", False))
+        self.assertEqual(h.history[-1]["content"], BAD_ADD)
+        self.assertEqual(len(h.history), 2)
+
+    def test_exec_verify_import_smoke_pass_and_repair(self) -> None:
+        demo = "```python\ndef f():\n    return 1\n\nif __name__ == '__main__':\n    raise SystemExit(input())\n```"
+        h = self._harness(verify=True)
+        summary, fake = self._run(h, [{"content": demo}], "Write a function f that returns 1.")
+        self.assertEqual((summary["verify_info"]["kind"], summary["verify_info"]["status"]), ("import", "pass"))
+        self.assertEqual(len(fake.calls), 1)
+
+        broken = "```python\nimport not_a_real_module_xyz\n\ndef f():\n    return 1\n```"
+        fixed = "```python\ndef f():\n    return 1\n```"
+        summary, fake = self._run(h, [{"content": broken}, {"content": fixed}], "Write f again.")
+        vi = summary["verify_info"]
+        self.assertEqual((vi["kind"], vi["status"]), ("import", "repaired"))
+        self.assertIn("not_a_real_module_xyz", vi["err_initial"])
+        self.assertIn("### Syntax / Import Error", fake.calls[1]["messages"][-1]["content"])
+        self.assertEqual(h.history[-1]["content"], fixed)
+
+    def test_exec_verify_prose_falls_back_to_prompt_audit_and_collapses(self) -> None:
+        h = self._harness(verify=True)
+        summary, fake = self._run(
+            h, [{"content": "The ridge point is peak FLOPs over bandwidth."}, {"content": "Audited: ridge = P / B."}],
+            "What is the roofline ridge point?",
+        )
+        self.assertEqual((summary["verify_info"]["kind"], summary["verify_info"]["status"]), ("audit", "audited"))
+        self.assertEqual(fake.calls[1]["messages"][-1]["content"], self.mh.AUDIT_VERIFY_PROMPT)
+        self.assertEqual([m["role"] for m in h.history], ["user", "assistant"])
+        self.assertEqual(h.history[-1]["content"], "Audited: ridge = P / B.")
+        self.assertFalse(any(m["content"] == self.mh.AUDIT_VERIFY_PROMPT for m in h.history))
+
+    def test_exec_verify_workspace_tests_repair_via_edit_file(self) -> None:
+        (self.ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (self.ws / "test_calc.py").write_text(
+            "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n",
+            encoding="utf-8",
+        )
+        h = self._harness(verify=True, use_tools=True, verify_tests="test_calc.py")
+        script = [
+            {"content": "I implemented add."},
+            {"tool_calls": [_tool_call("edit_file", {"path": "calc.py", "old_text": "return a - b", "new_text": "return a + b"})]},
+            {"content": "Fixed add: now returns a + b."},
+        ]
+        summary, fake = self._run(h, script, "Implement add in calc.py")
+        vi = summary["verify_info"]
+        self.assertEqual((vi["kind"], vi["status"], vi["ok_initial"], vi["ok_final"]), ("tests", "repaired", False, True))
+        self.assertIn("Workspace Test Failure", fake.calls[1]["messages"][-1]["content"])
+        self.assertEqual((self.ws / "calc.py").read_text(encoding="utf-8"), "def add(a, b):\n    return a + b\n")
+        self.assertEqual([m["role"] for m in h.history], ["user", "assistant"])
+        self.assertEqual(h.history[-1]["content"], "Fixed add: now returns a + b.")
+
+        # Passing tests -> no repair call
+        summary, fake = self._run(h, [{"content": "Already fine."}], "Check add")
+        self.assertEqual(summary["verify_info"]["status"], "pass")
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_exec_verify_tests_confined_to_workspace(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mlh_out_") as out_dir:
+            outside = Path(out_dir) / "test_evil.py"
+            outside.write_text("import unittest\n", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                self._harness(verify=True, verify_tests=str(outside))
+            with self.assertRaises(PermissionError):
+                self._harness(verify=True, verify_tests="../" + Path(out_dir).name + "/test_evil.py")
+            h = self._harness(verify=True)
+            h.verify_tests = str(outside)
+            with mock.patch.object(exec_verify, "run_pytest") as rp, mock.patch.object(self.mh, "run_pytest") as rp2:
+                summary, fake = self._run(h, [{"content": "answer"}], "q")
+                rp.assert_not_called()
+                rp2.assert_not_called()
+            self.assertEqual(summary["verify_info"]["status"], "refused")
+            self.assertEqual(len(fake.calls), 1)
+
+
+class TestHighAuditFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="test_fix_")
+        self.tmp = Path(self._tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _lora(path: Path, alpha: float, tensors: dict) -> Path:
+        kvs = {"general.architecture": "inkling2_loop", "general.type": "adapter", "adapter.type": "lora", "adapter.lora.alpha": float(alpha)}
+        return wsp_studio.write_gguf_lora(path, kvs, tensors)
+
+    # ---- wsp_studio compose ---------------------------------------------------
+    def test_compose_exact_effective_delta_with_unequal_alpha_and_rank(self) -> None:
+        rng = np.random.default_rng(7)
+        a1, a2, r1, r2, s = 2.0, 8.0, 2, 3, 0.5
+        base = {
+            "blk.0.attn_output.lora_b": rng.standard_normal((12, r1)).astype(np.float32),
+            "blk.0.attn_output.lora_a": rng.standard_normal((r1, 10)).astype(np.float32),
+            "blk.1.ffn_down_exps.lora_b": rng.standard_normal((4, 12, r1)).astype(np.float32),
+            "blk.1.ffn_down_exps.lora_a": rng.standard_normal((4, r1, 10)).astype(np.float32),
+        }
+        add = {
+            "blk.0.attn_output.lora_b": rng.standard_normal((12, r2)).astype(np.float32),
+            "blk.0.attn_output.lora_a": rng.standard_normal((r2, 10)).astype(np.float32),
+            "blk.1.ffn_down_exps.lora_b": rng.standard_normal((4, 12, r2)).astype(np.float32),
+            "blk.1.ffn_down_exps.lora_a": rng.standard_normal((4, r2, 10)).astype(np.float32),
+            "blk.7.attn_output.lora_b": rng.standard_normal((12, r2)).astype(np.float32),
+            "blk.7.attn_output.lora_a": rng.standard_normal((r2, 10)).astype(np.float32),
+        }
+        pb, pa = self._lora(self.tmp / "b.gguf", a1, base), self._lora(self.tmp / "a.gguf", a2, add)
+        res = wsp_studio.compose_orthogonal_loras(pb, pa, self.tmp / "c.gguf", add_scale=s)
+        self.assertLess(res["max_rel_delta_err"], 1e-6)
+        kvs_c, tc = wsp_studio.load_gguf_lora(self.tmp / "c.gguf")
+        self.assertEqual(float(kvs_c["adapter.lora.alpha"]), a1)
+        f_c = a1 / (r1 + r2)
+
+        def orth(b1, b2):
+            u, sv, _ = np.linalg.svd(b1.astype(np.float64), full_matrices=False)
+            u = u[:, sv > 1e-10 * sv[0]]
+            return b2.astype(np.float64) - u @ (u.T @ b2.astype(np.float64))
+
+        B1, A1, B2, A2 = (x.astype(np.float64) for x in (base["blk.0.attn_output.lora_b"], base["blk.0.attn_output.lora_a"],
+                                                           add["blk.0.attn_output.lora_b"], add["blk.0.attn_output.lora_a"]))
+        got = f_c * tc["blk.0.attn_output.lora_b"].astype(np.float64) @ tc["blk.0.attn_output.lora_a"].astype(np.float64)
+        want = (a1 / r1) * B1 @ A1 + s * (a2 / r2) * orth(B1, B2) @ A2
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(tc["blk.0.attn_output.lora_a"][:r1], A1 * (r1 + r2) / r1, rtol=1e-6)
+        np.testing.assert_allclose(tc["blk.0.attn_output.lora_a"][r1:], A2 * s * (a2 / r2) * (r1 + r2) / a1, rtol=1e-6)
+        for e in range(4):
+            B1e, A1e = base["blk.1.ffn_down_exps.lora_b"][e].astype(np.float64), base["blk.1.ffn_down_exps.lora_a"][e].astype(np.float64)
+            B2e, A2e = add["blk.1.ffn_down_exps.lora_b"][e], add["blk.1.ffn_down_exps.lora_a"][e].astype(np.float64)
+            got_e = f_c * tc["blk.1.ffn_down_exps.lora_b"][e].astype(np.float64) @ tc["blk.1.ffn_down_exps.lora_a"][e].astype(np.float64)
+            np.testing.assert_allclose(got_e, (a1 / r1) * B1e @ A1e + s * (a2 / r2) * orth(B1e, B2e) @ A2e, rtol=1e-5, atol=1e-5)
+        # add-only target: composite carries alpha1 at rank r2 -> effective delta must still be s*(a2/r2) B2 A2
+        got7 = (a1 / r2) * tc["blk.7.attn_output.lora_b"].astype(np.float64) @ tc["blk.7.attn_output.lora_a"].astype(np.float64)
+        want7 = s * (a2 / r2) * add["blk.7.attn_output.lora_b"].astype(np.float64) @ add["blk.7.attn_output.lora_a"].astype(np.float64)
+        np.testing.assert_allclose(got7, want7, rtol=1e-5, atol=1e-5)
+
+    def test_compose_zero_and_rank_deficient_b1_use_svd_not_qr(self) -> None:
+        rng = np.random.default_rng(3)
+        col = rng.standard_normal(12).astype(np.float32)
+        moe_b1 = np.zeros((2, 12, 2), dtype=np.float32)
+        moe_b1[1, :, 0] = col
+        moe_b1[1, :, 1] = col  # rank-1 (two identical columns)
+        base = {
+            "blk.0.attn_output.lora_b": np.zeros((12, 2), dtype=np.float32),
+            "blk.0.attn_output.lora_a": rng.standard_normal((2, 10)).astype(np.float32),
+            "blk.1.ffn_down_exps.lora_b": moe_b1,
+            "blk.1.ffn_down_exps.lora_a": rng.standard_normal((2, 2, 10)).astype(np.float32),
+        }
+        add = {
+            "blk.0.attn_output.lora_b": rng.standard_normal((12, 2)).astype(np.float32),
+            "blk.0.attn_output.lora_a": rng.standard_normal((2, 10)).astype(np.float32),
+            "blk.1.ffn_down_exps.lora_b": rng.standard_normal((2, 12, 2)).astype(np.float32),
+            "blk.1.ffn_down_exps.lora_a": rng.standard_normal((2, 2, 10)).astype(np.float32),
+        }
+        pb, pa = self._lora(self.tmp / "zb.gguf", 1.0, base), self._lora(self.tmp / "za.gguf", 1.0, add)
+        res = wsp_studio.compose_orthogonal_loras(pb, pa, self.tmp / "zc.gguf")
+        _, tc = wsp_studio.load_gguf_lora(self.tmp / "zc.gguf")
+        # Zero b1: nothing to project out -> b2 kept EXACTLY (QR would have produced an arbitrary basis).
+        np.testing.assert_array_equal(tc["blk.0.attn_output.lora_b"][:, 2:], add["blk.0.attn_output.lora_b"])
+        np.testing.assert_array_equal(tc["blk.1.ffn_down_exps.lora_b"][0, :, 2:], add["blk.1.ffn_down_exps.lora_b"][0])
+        # Rank-1 b1: only the single non-null direction is removed.
+        u = col.astype(np.float64) / np.linalg.norm(col.astype(np.float64))
+        b2 = add["blk.1.ffn_down_exps.lora_b"][1].astype(np.float64)
+        np.testing.assert_allclose(tc["blk.1.ffn_down_exps.lora_b"][1, :, 2:], b2 - np.outer(u, u @ b2), rtol=1e-5, atol=1e-6)
+        self.assertTrue(np.isfinite(res["max_ortho_err"]) and res["max_ortho_err"] < 1e-6)
+        self.assertLess(res["max_rel_delta_err"], 1e-6)
+        self.assertEqual(wsp_studio._nonnull_basis(np.zeros((5, 3))).shape, (5, 0))
+
+    # ---- wsp_studio profile / KV types --------------------------------------
+    def test_profile_guards_zero_median_and_non_2304_dims(self) -> None:
+        src = _make_synthetic_gguf_lora(self.tmp / "src.gguf", seed=5, n_moe_layers=4, n_attn_layers=3, n_experts=32, d_out=8, d_in=8)
+        sliced = self.tmp / "top3.gguf"
+        wsp_studio.compile_surgical_slice(src, sliced, keep_kind="all", top_k_experts=3)
+        prof = wsp_studio.profile_adapter(sliced)
+        json.dumps(prof, allow_nan=False)  # no Infinity / NaN anywhere
+        moe = [x for x in prof["layers"] if x["kind"] == "moe_ffn_down"]
+        self.assertTrue(all(x["active_experts"] == 3 and x["median_norm"] > 0 and np.isfinite(x["max_over_med"]) for x in moe))
+        attn_only = self.tmp / "attn.gguf"
+        wsp_studio.compile_surgical_slice(src, attn_only, keep_kind="attn_only")
+        prof_attn = wsp_studio.profile_adapter(attn_only)
+        self.assertGreater(len(prof_attn["subspace_top5_var"]), 0)  # d_out=8 != 2304 still profiled
+        self.assertGreater(prof_attn["subspace_top5_var"][0], 0.95)
+
+    def test_kv_value_types_roundtrip_losslessly(self) -> None:
+        kvs = {
+            "general.architecture": "inkling2_loop",
+            "custom.u32": np.uint32(7),
+            "custom.f64": np.float64(0.1),
+            "custom.u16_arr": wsp_studio.GGUFArray([1, 2, 3], 2),
+            "custom.empty_f64": wsp_studio.GGUFArray([], 12),
+            "custom.plain_float": 0.5,
+        }
+        tensors = {"blk.0.attn_output.lora_a": np.ones((1, 4), np.float32), "blk.0.attn_output.lora_b": np.ones((4, 1), np.float32)}
+        p1 = wsp_studio.write_gguf_lora(self.tmp / "kv1.gguf", kvs, tensors)
+        r1, t1 = wsp_studio.load_gguf_lora(p1)
+        self.assertEqual((r1["custom.u32"], r1["custom.u32"].gguf_type), (7, 4))
+        self.assertEqual((r1["custom.f64"], r1["custom.f64"].gguf_type), (0.1, 12))  # exact float64, not float32
+        self.assertEqual((list(r1["custom.u16_arr"]), r1["custom.u16_arr"].elem_type), ([1, 2, 3], 2))
+        self.assertEqual((list(r1["custom.empty_f64"]), r1["custom.empty_f64"].elem_type), ([], 12))
+        self.assertEqual(r1["custom.plain_float"].gguf_type, 6)
+        p2 = wsp_studio.write_gguf_lora(self.tmp / "kv2.gguf", r1, t1)
+        self.assertEqual(p1.read_bytes(), p2.read_bytes())
+        json.dumps(r1)  # typed values stay JSON-serializable
+
+    # ---- platonic memory ----------------------------------------------------
+    def test_platonic_memory_rejects_unrelated_queries(self) -> None:
+        from platonic_engine import PlatonicAuditMemory
+
+        mem = PlatonicAuditMemory(self.tmp / "mem.jsonl")
+        mem.add("KV cache memory formula", "KV cache bytes = 2 * n_layers * n_kv_heads * head_dim * seq_len * bytes_per_elem for GQA attention")
+        mem.add("Roofline ridge point", "Roofline ridge point = peak FLOPs / memory bandwidth; batch-1 decode is bandwidth bound")
+        mem.add("Dr. GRPO length bias", "Dr. GRPO removes per-sequence length normalization that biases vanilla GRPO toward long wrong answers")
+        mem.add("AdamW static state", "Mixed precision AdamW needs 16 bytes per trainable parameter of static training state")
+        for q in ("chocolate cake baking recipe with fresh strawberries", "best hiking trails near the mountains in autumn"):
+            self.assertEqual(mem.query(q, top_k=2, min_cos=0.18), [], msg=q)
+        hits = mem.query("how many bytes does the KV cache need for GQA", top_k=2, min_cos=0.18)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][1]["title"], "KV cache memory formula")
+        self.assertEqual(mem.query("roofline ridge point bandwidth", top_k=1, min_cos=0.18)[0][1]["title"], "Roofline ridge point")
+        self.assertEqual(mem.query("", min_cos=0.0), [])
+
+    # ---- tools.edit_file ----------------------------------------------------
+    def test_edit_file_strictly_confined_to_workspace(self) -> None:
+        ws = self.tmp / "ws"
+        ev_out = self.tmp / "evidence_outside"
+        for d in (ws / ".git", ws / "src", ws / ".venv" / "Lib", ws / "pkg" / ".git", ws / "evidence", ev_out):
+            d.mkdir(parents=True, exist_ok=True)
+        targets = {
+            "git": ws / ".git" / "config",
+            "src": ws / "src" / "mod.py",
+            "venv": ws / ".venv" / "Lib" / "site.py",
+            "nested_git": ws / "pkg" / ".git" / "HEAD",
+            "audit_inside": ws / "evidence" / "log.txt",
+            "audit_outside": ev_out / "log.txt",
+        }
+        for p in targets.values():
+            p.write_text("value = 1\n", encoding="utf-8")
+        tk = AuditToolkit(workspace_root=ws, kb=BM25KnowledgeBase(), python_exe=sys.executable)
+        tk.add_audit_root(ev_out)
+        tk.add_audit_root(ws / "evidence")
+        for label, p in targets.items():
+            with self.subTest(target=label):
+                out = tk.execute("edit_file", {"path": str(p), "old_text": "value = 1", "new_text": "value = 2"})
+                self.assertIn("PermissionError", out)
+                self.assertEqual(p.read_text(encoding="utf-8"), "value = 1\n")
+        # Reading the audit dirs is still allowed
+        self.assertIn("value = 1", tk.execute("read_file", {"path": str(targets["audit_outside"])}))
+        # Relative paths resolve against the workspace root (not the last-added audit dir); CRLF is preserved.
+        (ws / "notes.txt").write_bytes(b"line1\r\nline2\r\n")
+        out = tk.execute("edit_file", {"path": "notes.txt", "old_text": "line1\nline2", "new_text": "LINE1\nline2"})
+        self.assertTrue(out.startswith("OK:"), msg=out)
+        self.assertEqual((ws / "notes.txt").read_bytes(), b"LINE1\r\nline2\r\n")
+        # Non-UTF-8 files are refused, never silently rewritten with U+FFFD.
+        (ws / "latin1.py").write_bytes(b"name = 'caf\xe9'\n")
+        out = tk.execute("edit_file", {"path": "latin1.py", "old_text": "name", "new_text": "nom"})
+        self.assertTrue(out.startswith("ERROR: refusing"), msg=out)
+        self.assertEqual((ws / "latin1.py").read_bytes(), b"name = 'caf\xe9'\n")
+        # Escapes outside the workspace are refused.
+        out = tk.execute("edit_file", {"path": "../evidence_outside/log.txt", "old_text": "value = 1", "new_text": "x"})
+        self.assertIn("PermissionError", out)
+
+    # ---- rag_kb -------------------------------------------------------------
+    def test_rag_hyphen_subtokens_and_add_path_dedup(self) -> None:
+        from rag_kb import tokenize
+
+        self.assertEqual(tokenize("kv-cache"), ["kv-cache", "kv", "cache"])
+        self.assertEqual(tokenize("order-1 per_pass_replay"), ["order-1", "order", "per_pass_replay"])
+        self.assertEqual(tokenize("the-and"), ["the-and"])
+        kb_dir = self.tmp / "kb"
+        kb_dir.mkdir()
+        (kb_dir / "a.md").write_text("# KV\nThe kv-cache grows linearly with sequence length.\n", encoding="utf-8")
+        (kb_dir / "b.md").write_text("# Other\nRoofline ridge point math.\n", encoding="utf-8")
+        kb = BM25KnowledgeBase([kb_dir])
+        n0 = len(kb.chunks)
+        self.assertEqual(n0, 2)
+        hits = kb.search("cache", top_k=2, min_score=0.1)
+        self.assertEqual(hits[0][1].source, "a.md")
+        self.assertEqual(kb.add_path(kb_dir), 0)
+        self.assertEqual(kb.add_path(kb_dir / "a.md"), 0)
+        self.assertEqual(len(kb.chunks), n0)
+        self.assertEqual(len(kb.paths), 2)
+        (kb_dir / "c.md").write_text("# New\nfresh chunk\n", encoding="utf-8")
+        self.assertEqual(kb.add_path(kb_dir), 1)
+        self.assertEqual(len(kb.chunks), n0 + 1)
+
+    # ---- public surface & figure integrity ----------------------------------
+    def test_public_surface_has_no_platform_terms(self) -> None:
+        import re
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import make_figures  # noqa: E402
+
+        pat = re.compile(r"(?i)\bmac ?os\b|forensic|\bxnu\b|\btcc\b|apple silicon|\bdfu\b")
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIsNone(pat.search(readme_txt), msg=f"Disallowed platform term in README.md: {pat.search(readme_txt)}")
+        fig_strings = make_figures.render_all(dry=True)
+        self.assertGreater(len(fig_strings), 100)
+        for s in fig_strings:
+            self.assertIsNone(pat.search(s), msg=f"Disallowed platform term in figure text: {s!r}")
+
+    def test_figures_json_backed_and_overlap_free(self) -> None:
+        import struct
+        scripts_dir = REPO_ROOT / "scripts"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import make_figures  # noqa: E402
+
+        sov = REPO_ROOT / "benchmarks" / "results" / "results_sovereign_suite.json"
+        if not sov.exists():
+            self.skipTest("results_sovereign_suite.json not present")
+        out_dir = self.tmp / "figs"
+        strings = make_figures.render_all(out_dir=out_dir, dry=False)
+        self.assertGreater(len(strings), 100)
+        expected = [
+            "fig1_coding_budget_verify.png",
+            "fig2_domain_kb_and_dev_suite.png",
+            "fig3_xstest_factorial.png",
+            "fig4_wsp_geometry_throughput.png",
+        ]
+        for fname in expected:
+            p = out_dir / fname
+            self.assertTrue(p.exists(), msg=f"Missing rendered figure {fname}")
+            raw = p.read_bytes()
+            self.assertEqual(raw[:8], b"\x89PNG\r\n\x1a\n")
+            width = struct.unpack(">I", raw[16:20])[0]
+            self.assertGreaterEqual(width, 1940)
+            self.assertLessEqual(width, 2380)
 
 
 if __name__ == "__main__":

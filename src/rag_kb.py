@@ -20,11 +20,17 @@ STOPWORDS = {
 
 
 def tokenize(text: str) -> List[str]:
+    """Lowercase BM25 tokens; hyphenated terms also emit their parts (`kv-cache` -> kv-cache, kv, cache)."""
     out: List[str] = []
     for raw_t in TOKEN_RE.findall(text.lower()):
         t = raw_t.strip("._-")
         if len(t) > 1 and t not in STOPWORDS:
             out.append(t)
+        if "-" in t:
+            for sub in t.split("-"):
+                sub = sub.strip("._")
+                if len(sub) > 1 and sub not in STOPWORDS and sub != t:
+                    out.append(sub)
     return out
 
 
@@ -93,29 +99,39 @@ class BM25KnowledgeBase:
         self.chunks: List[Chunk] = []
         self.df: dict[str, int] = {}
         self.avgdl: float = 1.0
+        self._indexed_files: set[str] = set()
         for p in paths:
             self.add_path(p)
         self.rebuild_index()
 
+    def _index_file(self, fp: Path) -> int:
+        """Chunk one file exactly once (dedup by resolved, case-normalized path)."""
+        key = os.path.normcase(str(fp.resolve()))
+        if key in self._indexed_files:
+            return 0
+        self._indexed_files.add(key)
+        cs = chunk_markdown(fp)
+        self.chunks.extend(cs)
+        return len(cs)
+
     def add_path(self, path: Path) -> int:
+        """Index a file or directory; re-adding (or overlapping) paths never double-indexes chunks."""
         path = Path(path).resolve()
         added = 0
         exts = {".md", ".txt", ".rst", ".py", ".yaml", ".yml", ".json"}
         if path.is_file():
-            self.paths.append(path)
-            cs = chunk_markdown(path)
-            self.chunks.extend(cs)
-            added += len(cs)
+            if path not in self.paths:
+                self.paths.append(path)
+            added += self._index_file(path)
         elif path.is_dir():
-            self.paths.append(path)
+            if path not in self.paths:
+                self.paths.append(path)
             for root, dirs, files in os.walk(path):
                 dirs[:] = [d for d in dirs if d not in {".git", ".venv", "__pycache__", "node_modules", "build"}]
                 for fn in sorted(files):
                     fp = Path(root) / fn
                     if fp.suffix.lower() in exts and fp.stat().st_size <= 512_000:
-                        cs = chunk_markdown(fp)
-                        self.chunks.extend(cs)
-                        added += len(cs)
+                        added += self._index_file(fp)
         self.rebuild_index()
         return added
 
