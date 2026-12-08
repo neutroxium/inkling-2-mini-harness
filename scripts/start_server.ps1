@@ -1,87 +1,116 @@
+<#
+.SYNOPSIS
+  Start llama-server on the untouched Inkling-2-Mini base weights (no LoRA by default).
+.EXAMPLE
+  .\scripts\start_server.ps1 -Model D:\models\Inkling-2-Mini-IQ4_NL.gguf
+.EXAMPLE
+  .\scripts\start_server.ps1 -GpuLayers 0 -ExtraArgs "--no-repack"
+#>
 param(
+    [string]$Model = $env:INKLING_MODEL,
+    [string]$ServerExe = $env:LLAMA_SERVER,
     [int]$Port = 8089,
     [int]$Ctx = 16384,
-    [int]$Threads = 10,
-    [int]$BatchThreads = 12,
+    [int]$Parallel = 2,
+    [int]$GpuLayers = 99,
+    [string]$Lora = "",
     [double]$LoraScale = 1.0,
-    [switch]$NoLora,
-    [switch]$Vulkan,
-    [string]$GpuOffloadPattern = "\.ffn_.*_exps\.=CPU",
-    [switch]$Foreground
+    [string[]]$ExtraArgs = @(),
+    [int]$TimeoutSec = 300,
+    [switch]$Foreground,
+    [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$VulkanExe = Join-Path $Root "bin_vulkan\llama-server.exe"
-$CpuExe    = Join-Path $Root "bin\llama-server.exe"
-# Empirical benchmark: -march=native CPU (--no-repack) hits 10.4 tok/s vs 5.4-10.0 tok/s split Vulkan
-$UseVulkan = $Vulkan -and (Test-Path $VulkanExe)
-$ServerExe = if ($UseVulkan) { $VulkanExe } else { $CpuExe }
-$ModelPath = Join-Path $Root "models\inkling2_mini_iq4xs\Inkling-2-Mini-UD-IQ4_XS.gguf"
-$LoraPath  = Join-Path $Root "models\abliteration_lora_mrfakename\abliteration-lora.gguf"
-$LogDir    = Join-Path $Root "logs"
-$LogFile   = Join-Path $LogDir "server.log"
 
-if (-not (Test-Path $ServerExe)) { throw "Missing llama-server.exe at $ServerExe" }
-if (-not (Test-Path $ModelPath)) { throw "Missing model GGUF at $ModelPath" }
-New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+# Model: -Model, then $env:INKLING_MODEL, then <repo>\models\
+if (-not $Model) { $Model = Join-Path $Root "models\Inkling-2-Mini-IQ4_NL.gguf" }
 
-# Check if already listening on $Port
+# Server: -ServerExe, then $env:LLAMA_SERVER, then <repo>\bin\, then PATH
+if (-not $ServerExe) {
+    $local = Join-Path $Root "bin\llama-server.exe"
+    if (Test-Path $local) {
+        $ServerExe = $local
+    } else {
+        $cmd = Get-Command llama-server -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { $ServerExe = $cmd.Source }
+    }
+}
+
+if (-not $ServerExe -or -not (Test-Path $ServerExe)) {
+    throw "llama-server not found. Pass -ServerExe, set LLAMA_SERVER, put it in $Root\bin, or add it to PATH."
+}
+if (-not (Test-Path $Model)) {
+    throw "Model GGUF not found at $Model. Pass -Model or set INKLING_MODEL (Inkling-2-Mini-IQ4_NL.gguf from ggml-org/Inkling-2-Mini-GGUF)."
+}
+$ServerExe = (Resolve-Path $ServerExe).Path
+$Model = (Resolve-Path $Model).Path
+
+$argList = @(
+    "-m", $Model,
+    "-ngl", "$GpuLayers",
+    "-c", "$Ctx",
+    "-np", "$Parallel",
+    "-ctk", "q8_0",
+    "-ctv", "q8_0",
+    "--flash-attn", "on",
+    "--host", "127.0.0.1",
+    "--port", "$Port",
+    "--alias", $(if ($Lora) { "inkling-2-mini-lora" } else { "inkling-2-mini-base" })
+)
+
+if ($Lora) {
+    if (-not (Test-Path $Lora)) { throw "LoRA not found at $Lora" }
+    $argList += @("--lora-scaled", "$((Resolve-Path $Lora).Path):$LoraScale")
+}
+$argList += $ExtraArgs
+
+# Start-Process does not quote array elements, so quote paths that contain spaces.
+$quoted = @($argList | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } })
+
+if ($DryRun) {
+    Write-Host "`"$ServerExe`" $($quoted -join ' ')"
+    exit 0
+}
+
+# Reuse a healthy server on this port
 try {
-    $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2 -ErrorAction Stop
+    $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2
     if ($h.status -eq "ok") {
-        Write-Host "llama-server is already running and healthy on http://127.0.0.1:$Port" -ForegroundColor Green
+        Write-Host "A server is already healthy on http://127.0.0.1:$Port (its model and flags were not checked)." -ForegroundColor Yellow
         exit 0
     }
 } catch {}
 
-$argList = @(
-    "-m", $ModelPath,
-    "-c", "$Ctx",
-    "-np", "1",
-    "-t", "$Threads",
-    "-tb", "$BatchThreads",
-    "--host", "127.0.0.1",
-    "--port", "$Port",
-    "--alias", "inkling-2-mini-abliterated"
-)
-
-if ($UseVulkan) {
-    # Offload attention, shared FFN, embeddings & KV cache to RX 9060 XT (8 GB VRAM); keep MoE routed experts in 32 GB RAM
-    $argList += @("-ngl", "99", "-ot", $GpuOffloadPattern, "-ctk", "q8_0", "-ctv", "q8_0", "--flash-attn", "on")
-} else {
-    $argList += @("--no-repack")
-}
-
-if (-not $NoLora) {
-    if (-not (Test-Path $LoraPath)) { throw "Missing abliteration LoRA at $LoraPath" }
-    $argList += @("--lora-scaled", "${LoraPath}:${LoraScale}")
-}
-
 if ($Foreground) {
-    Write-Host "Starting Inkling-2-Mini (abliterated=$(-not $NoLora), scale=$LoraScale) on http://127.0.0.1:$Port ..." -ForegroundColor Cyan
     & $ServerExe @argList
     exit $LASTEXITCODE
 }
 
-Write-Host "Launching Inkling-2-Mini server in background on http://127.0.0.1:$Port ..." -ForegroundColor Cyan
-$proc = Start-Process -FilePath $ServerExe -ArgumentList $argList -RedirectStandardOutput $LogFile -RedirectStandardError (Join-Path $LogDir "server.err.log") -PassThru -WindowStyle Hidden
+$LogDir = Join-Path $Root "logs"
+$ErrLog = Join-Path $LogDir "server.err.log"
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
-for ($i = 0; $i -lt 90; $i++) {
+Write-Host "Launching llama-server on http://127.0.0.1:$Port ..." -ForegroundColor Cyan
+$proc = Start-Process -FilePath $ServerExe -ArgumentList $quoted -RedirectStandardOutput (Join-Path $LogDir "server.log") -RedirectStandardError $ErrLog -PassThru -WindowStyle Hidden
+
+$deadline = (Get-Date).AddSeconds($TimeoutSec)
+while ((Get-Date) -lt $deadline) {
     Start-Sleep -Seconds 1
     if ($proc.HasExited) {
-        Write-Host "Server exited unexpectedly with code $($proc.ExitCode). Tail of stderr:" -ForegroundColor Red
-        Get-Content (Join-Path $LogDir "server.err.log") -Tail 30
+        Write-Host "Server exited with code $($proc.ExitCode). Tail of stderr:" -ForegroundColor Red
+        Get-Content $ErrLog -Tail 30
         exit 1
     }
     try {
-        $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2 -ErrorAction Stop
+        $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2
         if ($h.status -eq "ok") {
-            Write-Host "Ready! PID=$($proc.Id) | Web UI: http://127.0.0.1:$Port | API: http://127.0.0.1:$Port/v1" -ForegroundColor Green
+            Write-Host "Ready. PID=$($proc.Id) | API: http://127.0.0.1:$Port/v1" -ForegroundColor Green
             exit 0
         }
     } catch {}
 }
 
-Write-Host "Timed out waiting for server health on port $Port (PID=$($proc.Id)). Check $LogDir." -ForegroundColor Yellow
+Write-Host "Timed out after $TimeoutSec s (PID=$($proc.Id) still running). Check $LogDir." -ForegroundColor Yellow
 exit 1

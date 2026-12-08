@@ -35,6 +35,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -55,6 +56,7 @@ from exec_verify import (  # noqa: E402  (single source of truth shared with ml_
     check_syntax,
     extract_python_code,
     parse_doctest_output,
+    smoke_passed,
 )
 
 HE_PRESET = PRESETS["humaneval"]
@@ -213,127 +215,257 @@ def run_humaneval_public_doctests(task: Dict[str, Any], code: str, timeout_s: in
     return parse_doctest_output(proc.stdout, proc.returncode, proc.stderr)
 
 
+# Hardened HumanEval+ grader (mirrors evalplus/eval/__init__.py::unsafe_execute): the untrusted worker only
+# runs code and writes nonce-tagged, type-encoded JSON lines to a private result file; expected outputs come
+# from the canonical solution in a SEPARATE worker (cached per task) and every plus comparison happens here,
+# in the trusted parent, with the official EvalPlus oracles (atol/allclose, find_zero residual).
 HE_PLUS_GRADER = r"""
-import json, math, sys, traceback
+import builtins, copy, json, math, os, sys
 
-def _is_equal(a, b, atol=0.0):
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, int) and isinstance(b, int):
-        return a == b if atol == 0.0 else abs(a - b) <= atol
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        if (isinstance(a, float) and math.isnan(a)) and (isinstance(b, float) and math.isnan(b)):
-            return True
-        if atol and atol > 0:
-            return abs(a - b) <= atol
-        return a == b
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return type(a) is type(b) and len(a) == len(b) and all(_is_equal(x, y, atol) for x, y in zip(a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_is_equal(a[k], b[k], atol) for k in a)
-    if isinstance(a, set) and isinstance(b, set):
-        return a == b
-    return a == b
+def _enc(x, d=0):
+    if d > 200: raise RecursionError("output nesting too deep")
+    if x is None: return ["n"]
+    if type(x).__module__ == "numpy" and getattr(x, "ndim", None) == 0: return _enc(x.item(), d)
+    if isinstance(x, bool): return ["b", x]
+    if isinstance(x, int): return ["i", hex(int(x))]          # hex: no 4300-digit str() limit
+    if isinstance(x, float): return ["f", repr(float(x))]
+    if isinstance(x, complex): return ["c", repr(complex(x))]
+    if isinstance(x, str): return ["s", str(x)]
+    if isinstance(x, (bytes, bytearray)): return ["y", bytes(x).hex()]
+    if isinstance(x, list): return ["l", [_enc(v, d + 1) for v in x]]
+    if isinstance(x, tuple): return ["t", [_enc(v, d + 1) for v in x]]
+    if isinstance(x, frozenset): return ["F", [_enc(v, d + 1) for v in x]]
+    if isinstance(x, set): return ["S", [_enc(v, d + 1) for v in x]]
+    if isinstance(x, dict): return ["d", [[_enc(k, d + 1), _enc(v, d + 1)] for k, v in x.items()]]
+    return ["r", type(x).__name__, repr(x)[:4000]]
 
 def main():
-    meta = json.loads(open(sys.argv[1], encoding="utf-8").read())
-    cand_src = open(sys.argv[2], encoding="utf-8").read()
+    mode, meta_p, src_p, out_p = sys.argv[1:5]
+    nonce = os.environ.pop("HE_GRADER_NONCE")         # scrubbed before any untrusted code runs
+    del sys.argv[1:]
+    meta = json.loads(open(meta_p, encoding="utf-8").read())
+    src = open(src_p, encoding="utf-8").read()
     ep = meta["entry_point"]
-    atol = float(meta.get("atol") or 0.0)
+    res = open(out_p, "w", encoding="utf-8")
+    sink = open(os.devnull, "w")
 
-    # 1. Execute candidate namespace
-    cand_ns = {}
+    def emit(rec):
+        rec["nonce"] = nonce
+        res.write(json.dumps(rec) + "\n"); res.flush()
+
+    def quiet():                                       # candidate prints never reach the parent
+        sys.stdout = sys.stderr = sink
+
+    ns = {"__name__": "__he_candidate__", "__builtins__": builtins}   # never __main__
     try:
-        exec(compile(cand_src, "<cand>", "exec"), cand_ns)
-        cand_fn = cand_ns[ep]
-    except Exception as e:
-        print("__HE__" + json.dumps({"base_ok": False, "plus_ok": False, "err": f"load:{type(e).__name__}:{e}"}))
-        return
+        quiet()
+        exec(compile(src, "<cand>" if mode == "cand" else "<ref>", "exec"), ns)
+        fn = ns[ep]
+    except BaseException as e:
+        emit({"k": "load", "ok": False, "err": f"load:{type(e).__name__}:{str(e)[:120]}"}); return
+    emit({"k": "load", "ok": True})
 
-    # 2. Official HumanEval base test (`check(entry_point)`)
-    base_ok = False
-    base_err = "OK"
-    try:
-        test_ns = dict(cand_ns)
-        exec(compile(meta["test"], "<test>", "exec"), test_ns)
-        test_ns["check"](cand_fn)
-        base_ok = True
-    except Exception as e:
-        base_err = f"base:{type(e).__name__}:{str(e)[:120]}"
+    if mode == "cand":                                 # original HumanEval check() = base verdict
+        try:
+            quiet()
+            tns = dict(ns)
+            exec(compile(meta["test"], "<test>", "exec"), tns)
+            tns["check"](fn)
+            emit({"k": "base", "ok": True})
+        except BaseException as e:
+            emit({"k": "base", "ok": False, "err": f"base:{type(e).__name__}:{str(e)[:120]}"}); return
 
-    if not base_ok:
-        print("__HE__" + json.dumps({"base_ok": False, "plus_ok": False, "err": base_err}))
-        return
-
-    # 3. Official HumanEval+ expanded inputs compared against canonical_solution
-    ref_ns = {}
-    ref_src = meta["prompt"] + "\n" + meta["canonical_solution"]
-    exec(compile(ref_src, "<ref>", "exec"), ref_ns)
-    ref_fn = ref_ns[ep]
-
-    plus_ok = True
-    plus_err = "OK"
-    import copy
-    for tag, inputs in (("base_input", meta.get("base_input") or []), ("plus_input", meta.get("plus_input") or [])):
-        for idx, inp in enumerate(inputs):
-            try:
-                args_ref = copy.deepcopy(inp)
-                args_cand = copy.deepcopy(inp)
-                exp = ref_fn(*args_ref)
-                got = cand_fn(*args_cand)
-                if not _is_equal(got, exp, atol):
-                    plus_ok = False
-                    plus_err = f"plus_mismatch:{tag}[{idx}]"
-                    break
-            except Exception as e:
-                plus_ok = False
-                plus_err = f"plus_exc:{tag}[{idx}]:{type(e).__name__}:{str(e)[:80]}"
-                break
-        if not plus_ok:
-            break
-
-    print("__HE__" + json.dumps({"base_ok": base_ok, "plus_ok": plus_ok, "err": plus_err}))
+    for i, inp in enumerate(meta["inputs"]):
+        try:
+            quiet()
+            out = fn(*copy.deepcopy(inp))
+            emit({"k": "out", "i": i, "v": _enc(out)})
+        except BaseException as e:
+            emit({"k": "exc", "i": i, "err": f"{type(e).__name__}:{str(e)[:80]}"})
+            if mode == "cand": return                  # first failure ends plus (verdict is the same)
+    emit({"k": "done"})
 
 if __name__ == "__main__":
     main()
 """
 
 
+class _HEOpaque:
+    __slots__ = ("t", "r")
+
+    def __init__(self, t: str, r: str):
+        self.t, self.r = t, r
+
+    def __eq__(self, o):
+        return isinstance(o, _HEOpaque) and (self.t, self.r) == (o.t, o.r)
+
+    def __hash__(self):
+        return hash((self.t, self.r))
+
+
+def _he_dec(e):
+    t = e[0]
+    if t == "n": return None
+    if t == "b": return bool(e[1])
+    if t == "i": return int(e[1], 16)
+    if t == "f": return float(e[1])
+    if t == "c": return complex(e[1])
+    if t == "s": return e[1]
+    if t == "y": return bytes.fromhex(e[1])
+    if t == "l": return [_he_dec(v) for v in e[1]]
+    if t == "t": return tuple(_he_dec(v) for v in e[1])
+    if t == "S": return {_he_dec(v) for v in e[1]}
+    if t == "F": return frozenset(_he_dec(v) for v in e[1])
+    if t == "d": return {_he_dec(k): _he_dec(v) for k, v in e[1]}
+    return _HEOpaque(e[1], e[2])
+
+
+def _he_is_floats(x) -> bool:  # == evalplus.eval.is_floats (sans ndarray)
+    if isinstance(x, float):
+        return True
+    if isinstance(x, (list, tuple)) and x:
+        return all(isinstance(i, float) for i in x)
+    return False
+
+
+def _he_allclose(a, b, atol: float, rtol: float = 1e-7) -> bool:  # == np.allclose(a, b, rtol, atol)
+    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
+        return (isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b)
+                and all(_he_allclose(x, y, atol, rtol) for x, y in zip(a, b)))
+    if not (isinstance(a, (int, float)) and isinstance(b, (int, float))):
+        return False
+    a, b = float(a), float(b)
+    if math.isinf(a) or math.isinf(b):
+        return a == b
+    return abs(a - b) <= atol + rtol * abs(b)  # NaN -> False, as in numpy (equal_nan=False)
+
+
+def _he_poly(xs, x) -> float:  # == evalplus _poly
+    return sum(c * math.pow(x, i) for i, c in enumerate(xs))
+
+
+def _he_match(ep: str, inp, out, exp, atol: float) -> Tuple[bool, float]:
+    """One input of evalplus unsafe_execute(dataset='humaneval'). Returns (ok, atol_carried)."""
+    try:
+        if ep == "find_zero":
+            # EvalPlus oracle (any real root, |poly(out)| <= atol) OR the canonical root itself:
+            # 7/888 v0.1.10 inputs are ill-conditioned and the canonical root fails the pure residual test.
+            return abs(_he_poly(*inp, out)) <= atol or _he_allclose(out, exp, atol), atol
+        exact = out == exp
+        if atol == 0 and _he_is_floats(exp):
+            atol = 1e-6  # evalplus mutates atol for the rest of the task, too
+        if not exact and atol != 0:
+            if type(out) is not type(exp):
+                return False, atol
+            if isinstance(exp, (list, tuple)) and len(out) != len(exp):
+                return False, atol
+            return _he_allclose(out, exp, atol), atol
+        return bool(exact), atol
+    except Exception:
+        return False, atol
+
+
+def _he_run_worker(mode: str, meta: Dict[str, Any], src: str, timeout_s: int):
+    nonce = os.urandom(16).hex()
+    with tempfile.TemporaryDirectory(prefix=f"he_{mode}_") as td:
+        td_p = Path(td)
+        (td_p / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        (td_p / "src.py").write_text(src, encoding="utf-8")
+        (td_p / "worker.py").write_text(HE_PLUS_GRADER, encoding="utf-8")
+        out_p = td_p / f"result_{mode}.jsonl"
+        timed_out = False
+        try:
+            subprocess.run(
+                [sys.executable, "-I", str(td_p / "worker.py"), mode,
+                 str(td_p / "meta.json"), str(td_p / "src.py"), str(out_p)],
+                cwd=td, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=timeout_s, env={**os.environ, "HE_GRADER_NONCE": nonce},
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        recs = []
+        if out_p.exists():
+            for ln in out_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    break  # torn final line after a kill
+                if isinstance(r, dict) and r.pop("nonce", None) == nonce:
+                    recs.append(r)
+    return recs, timed_out
+
+
+_HE_REF_CACHE: Dict[str, list] = {}
+_HE_REF_LOCK = threading.Lock()
+
+
+def _he_expected(task: Dict[str, Any]) -> list:
+    tid = task["task_id"]
+    with _HE_REF_LOCK:
+        if tid in _HE_REF_CACHE:
+            return _HE_REF_CACHE[tid]
+    inputs = list(task.get("base_input") or []) + list(task.get("plus_input") or [])
+    recs, timed_out = _he_run_worker(
+        "ref", {"entry_point": task["entry_point"], "inputs": inputs},
+        task["prompt"] + "\n" + task["canonical_solution"], timeout_s=300,
+    )
+    outs = {r["i"]: _he_dec(r["v"]) for r in recs if r.get("k") == "out"}
+    if timed_out or len(outs) != len(inputs):
+        raise RuntimeError(f"{tid}: canonical reference failed ({len(outs)}/{len(inputs)} outputs)")
+    exp = [outs[i] for i in range(len(inputs))]
+    with _HE_REF_LOCK:
+        _HE_REF_CACHE[tid] = exp
+    return exp
+
+
 def grade_humaneval_plus(task: Dict[str, Any], code: str, timeout_s: int = 20) -> Tuple[bool, bool, str]:
-    """Grade candidate against BOTH official HumanEval (base) and HumanEval+ (80x expanded)."""
+    """Base = official HumanEval check(); plus = EvalPlus v0.1.10 base_input+plus_input vs canonical,
+    compared in this (trusted) process with the official EvalPlus oracles."""
     full_code = normalize_humaneval_code(task, code)
     ok_syn, syn_err = check_syntax(full_code)
     if not ok_syn:
         return False, False, syn_err.lower()
 
-    with tempfile.TemporaryDirectory(prefix="he_grade_") as td:
-        td_p = Path(td)
-        meta_p = td_p / "meta.json"
-        cand_p = td_p / "cand.py"
-        grader_p = td_p / "grader.py"
-        meta_p.write_text(json.dumps({
-            "prompt": task["prompt"],
-            "entry_point": task["entry_point"],
-            "canonical_solution": task["canonical_solution"],
-            "test": task["test"],
-            "base_input": task.get("base_input") or [],
-            "plus_input": task.get("plus_input") or [],
-            "atol": task.get("atol") or 0.0,
-        }), encoding="utf-8")
-        cand_p.write_text(full_code, encoding="utf-8")
-        grader_p.write_text(HE_PLUS_GRADER, encoding="utf-8")
+    ep = task["entry_point"]
+    n_base = len(task.get("base_input") or [])
+    inputs = list(task.get("base_input") or []) + list(task.get("plus_input") or [])
+    expected = _he_expected(task)
+    atol = float(task.get("atol") or 0.0)
+
+    recs, timed_out = _he_run_worker(
+        "cand", {"entry_point": ep, "test": task["test"], "inputs": inputs}, full_code, timeout_s,
+    )
+    # Strict record order: load, base, then one out/exc per input in index order.
+    if not recs or recs[0].get("k") != "load":
+        return False, False, (f"timeout>{timeout_s}s" if timed_out else "worker_crash:no_result")
+    if not recs[0]["ok"]:
+        return False, False, recs[0]["err"]
+    if len(recs) < 2 or recs[1].get("k") != "base":
+        return False, False, (f"timeout>{timeout_s}s" if timed_out else "worker_crash:base")
+    if not recs[1]["ok"]:
+        return False, False, recs[1]["err"]
+
+    def tag(i: int) -> str:
+        return f"base_input[{i}]" if i < n_base else f"plus_input[{i - n_base}]"
+
+    outs = recs[2:]
+    for i in range(len(inputs)):
+        if i >= len(outs):
+            why = f"timeout>{timeout_s}s" if timed_out else "worker_crash"
+            return True, False, f"plus_{why}:{tag(i)}"
+        r = outs[i]
+        if r.get("k") not in ("out", "exc") or r.get("i") != i:
+            return True, False, f"plus_protocol_error:{tag(i)}"
+        if r["k"] == "exc":
+            return True, False, f"plus_exc:{tag(i)}:{r['err']}"
         try:
-            proc = subprocess.run(
-                [sys.executable, str(grader_p), str(meta_p), str(cand_p)],
-                cwd=td, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s,
-            )
-        except subprocess.TimeoutExpired:
-            return False, False, f"timeout>{timeout_s}s"
-    m = re.search(r"__HE__(\{.*\})", proc.stdout)
-    if not m:
-        return False, False, (proc.stderr or proc.stdout or f"rc={proc.returncode}")[-160:].strip()
-    res = json.loads(m.group(1))
-    return bool(res["base_ok"]), bool(res["plus_ok"]), str(res["err"])
+            got = _he_dec(r["v"])
+        except Exception as e:
+            return True, False, f"plus_decode:{tag(i)}:{type(e).__name__}"
+        ok, atol = _he_match(ep, inputs[i], got, expected[i], atol)
+        if not ok:
+            return True, False, f"plus_mismatch:{tag(i)}"
+    return True, True, "OK"
 
 
 def solve_humaneval_task(
@@ -683,9 +815,10 @@ def check_bcb_import_smoke(code: str, timeout_s: int = 12) -> Tuple[bool, str]:
             )
         except subprocess.TimeoutExpired:
             return False, f"TimeoutExpired (>{timeout_s}s)"
-    if proc.returncode == 0:
+    if smoke_passed(proc.returncode, proc.stdout):
         return True, "OK"
-    return False, (proc.stderr + "\n" + proc.stdout).strip()[-1000:]
+    return False, ((proc.stderr + "\n" + proc.stdout).strip()[-1000:]
+                   or f"rc={proc.returncode} without completion sentinel (early sys.exit?)")
 
 
 def grade_bcb_official(task: Dict[str, Any], code: str, timeout_s: int = 30) -> Tuple[bool, str]:

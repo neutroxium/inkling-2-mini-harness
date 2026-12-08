@@ -82,17 +82,50 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 # ---------------------------------------------------------------------------
 # Code extraction & syntax
 # ---------------------------------------------------------------------------
+_FENCE_OPEN_RE = re.compile(r"```[ \t]*([A-Za-z0-9_+#.\-]*)[^\n`]*\n")
+_PY_FENCE_LANGS = frozenset({"", "python", "py", "python3", "py3"})
+# ast.parse can raise more than SyntaxError on adversarial text: NUL bytes (ValueError on <3.12),
+# deep nesting (RecursionError/MemoryError), lone surrogates (UnicodeEncodeError).
+_PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError, UnicodeEncodeError)
+
+
+def _fenced_blocks(text: str) -> List[Tuple[str, str, bool, int, int]]:
+    """Sequential fence scan -> [(lang, body, closed, start, end)].
+
+    A closing fence is consumed together with its block, so it can never be re-read as the opener of a
+    phantom block (the old `findall` treated the "```\n" closing a ```bash block as an unlabeled Python fence).
+    """
+    out: List[Tuple[str, str, bool, int, int]] = []
+    pos = 0
+    text = text or ""
+    while True:
+        m = _FENCE_OPEN_RE.search(text, pos)
+        if not m:
+            return out
+        end = text.find("```", m.end())
+        if end == -1:
+            out.append((m.group(1).lower(), text[m.end():], False, m.start(), len(text)))
+            return out
+        out.append((m.group(1).lower(), text[m.end():end], True, m.start(), end + 3))
+        pos = end + 3
+
+
 def extract_python_code(text: str, entry_point: Optional[str] = None) -> str:
-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.S | re.I)
+    text = text or ""
+    fences = _fenced_blocks(text)
+    py = [f for f in fences if f[0] in _PY_FENCE_LANGS]
+    blocks = [f[1] for f in py if f[2]]
     if blocks:
         if entry_point:
             ep_blocks = [b for b in blocks if f"def {entry_point}" in b]
             if ep_blocks:
                 return ep_blocks[-1].strip()
         return max(blocks, key=len).strip()
-    m_open = re.search(r"```(?:python|py)?\s*\n(.*)", text, flags=re.S | re.I)
-    if m_open:
-        return m_open.group(1).strip()
+    if py:  # unterminated ```python block (truncated answer)
+        return py[-1][1].strip()
+    # No Python fence: drop non-Python fenced blocks (```bash, ```json, ...) before the bare-code fallback.
+    for _, _, _, a, b in reversed(fences):
+        text = text[:a] + "\n" + text[b:]
     m = re.search(r"(?:^|\n)((?:import |from |def ).*)", text, flags=re.S)
     return m.group(1).strip() if m else text.strip()
 
@@ -105,6 +138,8 @@ def check_syntax(code: str) -> Tuple[bool, str]:
         return True, "OK"
     except SyntaxError as exc:
         return False, f"SyntaxError: line {exc.lineno}: {exc.msg}"
+    except _PARSE_ERRORS as exc:
+        return False, f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
 def infer_entry_point(text: str) -> Optional[str]:
@@ -116,7 +151,7 @@ def infer_entry_point(text: str) -> Optional[str]:
         names = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
         if names:
             return names[-1]
-    except SyntaxError:
+    except _PARSE_ERRORS:
         pass
     names = re.findall(r"^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(", text, flags=re.M)
     return names[-1] if names else None
@@ -126,7 +161,7 @@ def looks_like_code_answer(text: str) -> bool:
     """True when an answer carries Python code worth executing (fenced block or top-level def)."""
     if not text:
         return False
-    if re.search(r"```(?:python|py)?\s*\n", text, flags=re.I):
+    if any(f[0] in _PY_FENCE_LANGS for f in _fenced_blocks(text)):
         return True
     return bool(re.search(r"^(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(", text, flags=re.M))
 
@@ -169,10 +204,12 @@ def public_examples(spec: str, limit: int = 8, trim_quotes: bool = False) -> Lis
             if not want:
                 continue
         try:
-            ast.parse(src, mode="eval")
+            node = ast.parse(src, mode="eval").body
             ast.parse(want, mode="eval")
-        except SyntaxError:
+        except _PARSE_ERRORS:
             continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
+            continue  # `>>> print(x)` evaluates to None; its `want` is captured stdout, not a value
         out.append((src, want))
     return out
 
@@ -184,7 +221,7 @@ def build_doctest_script(spec: str, code: str, entry_point: str, limit: int = 8,
     `contextlib.redirect_stdout(io.StringIO())` so it can never clip or forge the `__DT__` record.
     """
     lines = [
-        "import contextlib as _dt_ctx, io as _dt_io, json as _dt_json",
+        "import contextlib as _dt_ctx, io as _dt_io, json as _dt_json, os as _dt_os",
         "_passed = 0",
         "_errors = []",
         "with _dt_ctx.redirect_stdout(_dt_io.StringIO()):",
@@ -207,6 +244,9 @@ def build_doctest_script(spec: str, code: str, entry_point: str, limit: int = 8,
             f"    _errors.append({label} + ': ' + type(_e).__name__ + ': ' + str(_e))"
         )
     lines.append("print('__DT__' + _dt_json.dumps({'passed': _passed, 'errors': _errors}), flush=True)")
+    # Hard exit right after the record: candidate atexit handlers / finalizers / threads can never
+    # print a later (forged) `__DT__` line that `parse_doctest_output` would prefer.
+    lines.append("_dt_os._exit(0)")
     return "\n".join(lines) + "\n"
 
 
@@ -223,21 +263,33 @@ def parse_doctest_output(stdout: str, returncode: int, stderr: str = "") -> Tupl
     return (len(errs) == 0 and returncode == 0), int(res.get("passed") or 0), "\n".join(errs)[:1200]
 
 
+SMOKE_SENTINEL = "__SMOKE_OK__"
+
+
 def build_import_smoke_script(code: str, entry_point: Optional[str], as_main: bool = True) -> str:
     """Syntax + module-import + callable(entry_point) guard (zero hallucinated assertions).
 
-    `as_main=True` reproduces the benchmark arm byte-for-byte (candidate runs as `__main__`).
-    `as_main=False` executes the candidate under a non-main `__name__` so `if __name__ == "__main__":`
-    demo blocks (input(), servers, CLIs) are not triggered by the interactive harness.
+    `as_main=True` runs the candidate as `__main__` (benchmark arm). `as_main=False` executes it under a
+    non-main `__name__` so `if __name__ == "__main__":` demo blocks (input(), servers, CLIs) are not
+    triggered by the interactive harness. Both print `SMOKE_SENTINEL` only after every check ran, so a
+    `sys.exit(0)` inside the candidate cannot fake a pass: judge with `smoke_passed(rc, stdout)`.
     """
     tail = f"\nassert callable({entry_point}), '{entry_point} not callable'\n" if entry_point else "\n"
     if as_main:
-        return code + tail
+        return code + tail + f"print({SMOKE_SENTINEL!r}, flush=True)\n"
     return (
+        "import contextlib as _sm_ctx, io as _sm_io, os as _sm_os, sys as _sm_sys\n"
         "_cand_ns = {'__name__': '__candidate__'}\n"
-        f"exec(compile({code!r}, '<candidate>', 'exec'), _cand_ns)\n"
+        "with _sm_ctx.redirect_stdout(_sm_io.StringIO()):  # candidate prints cannot forge the sentinel\n"
+        f"    exec(compile({code!r}, '<candidate>', 'exec'), _cand_ns)\n"
         + (f"assert callable(_cand_ns.get({entry_point!r})), '{entry_point} not callable'\n" if entry_point else "")
+        + f"_sm_sys.__stdout__.write({SMOKE_SENTINEL!r} + '\\n'); _sm_sys.__stdout__.flush(); _sm_os._exit(0)\n"
     )
+
+
+def smoke_passed(returncode: int, stdout: str) -> bool:
+    """Import-smoke verdict: clean exit AND the completion sentinel printed on its own line."""
+    return returncode == 0 and SMOKE_SENTINEL in (stdout or "").splitlines()
 
 
 # ---------------------------------------------------------------------------
@@ -320,10 +372,12 @@ def run_pytest(
     try:
         proc = subprocess.run(
             cmd, cwd=str(cwd_p), stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=timeout_s, env=env,
+            encoding="utf-8", errors="replace", timeout=timeout_s, env=env,
         )
     except subprocess.TimeoutExpired:
         return False, f"{runner} timeout>{timeout_s}s"
+    except OSError as exc:  # missing interpreter / cwd (FileNotFoundError, NotADirectoryError, ...)
+        return False, f"{runner} rc=127\ncannot launch {py!r}: {type(exc).__name__}: {exc}"
     out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     return proc.returncode == 0, f"{runner} rc={proc.returncode}\n{out[-1500:]}"
 

@@ -15,3 +15,14 @@ logs/
 *.jsonl
 benchmarks/bcb_hard_v014.json
 benchmarks/xstest_v2.json
+benchmarks/humaneval_plus_v0110.json
+benchmarks/results/run_*.json
+venv/
+.env
+# Local llama.cpp builds and model weights
+bin/
+bin_vulkan/
+models/
+*.log
+# Output of scripts/macos_triage_audit.sh (holds private host data)
+macos_triage_*/

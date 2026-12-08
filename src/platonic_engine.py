@@ -112,6 +112,20 @@ def _hashed_bow(text: str, dim: int = 512) -> np.ndarray:
     return v / nrm if nrm > 1e-12 else v
 
 
+def _normalize_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+    """Coerce a loaded JSONL record so a hand-edited / malformed store can never crash the rebuild."""
+    tags = rec.get("tags") or []
+    if isinstance(tags, str):
+        tags = [tags]
+    elif not isinstance(tags, (list, tuple)):
+        tags = []
+    rec["tags"] = [t if isinstance(t, str) else str(t) for t in tags if t is not None]
+    for k in ("title", "content", "source"):
+        if k in rec and not isinstance(rec[k], str):
+            rec[k] = "" if rec[k] is None else str(rec[k])
+    return rec
+
+
 class PlatonicAuditMemory:
     """
     Persistent verified memory indexed in a low-rank Platonic SVD subspace (up to 256 PCs).
@@ -135,23 +149,32 @@ class PlatonicAuditMemory:
     def load(self) -> None:
         self.records = []
         if self.store_path.exists():
-            for line in self.store_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            # Split strictly on "\n": str.splitlines() also splits on U+2028/U+2029/\x1c-\x1e/\x85, which
+            # json.dumps(ensure_ascii=False) leaves raw inside strings, tearing valid records apart.
+            for line in self.store_path.read_text(encoding="utf-8", errors="replace").split("\n"):
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    self.records.append(json.loads(line))
-                except json.JSONDecodeError:
+                    rec = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
                     continue
+                if isinstance(rec, dict):  # skip `5`, `[]`, `"x"`, `null` lines
+                    self.records.append(_normalize_record(rec))
         self._rebuild_subspace()
 
     def add(self, title: str, content: str, source: str = "verified", tags: Optional[List[str]] = None) -> Dict[str, Any]:
+        if not isinstance(title, str) or not isinstance(content, str):
+            raise ValueError("title and content must be strings")
+        if tags is not None and (not isinstance(tags, (list, tuple)) or not all(isinstance(t, str) for t in tags)):
+            raise ValueError("tags must be a list of strings")
+        tags = list(tags or [])
         rec = {
             "ts": datetime.datetime.now().isoformat(timespec="seconds"),
             "title": title.strip(),
             "content": content.strip(),
-            "source": source,
-            "tags": tags or [],
+            "source": str(source),
+            "tags": tags,
         }
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.store_path, "a", encoding="utf-8") as f:
@@ -168,7 +191,7 @@ class PlatonicAuditMemory:
             self.raw_keys = None
             return
         X = np.vstack([
-            _hashed_bow(f"{r.get('title', '')} {' '.join(r.get('tags', []))} {r.get('content', '')}", self.raw_dim)
+            _hashed_bow(f"{r.get('title', '')} {' '.join(r.get('tags') or [])} {r.get('content', '')}", self.raw_dim)
             for r in self.records
         ])
         self.raw_keys = X

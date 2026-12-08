@@ -1,12 +1,15 @@
-# Core runtime & figure generation
-numpy>=1.26
-matplotlib>=3.8
-# Required for internal benchmark autograd/quantization verifiers (A2, A4)
-torch>=2.2
+# Tests, figure generation, and the WSP studio
+numpy>=1.26,<3
+matplotlib>=3.8,<4
+# Needed by one python_exec test in tests/test_repo.py and by the dev-suite verifiers (A2, A4).
+# 2.3 is the first release line that supports NumPy 2. CPU wheels are enough:
+#   pip install "torch>=2.3,<3" --index-url https://download.pytorch.org/whl/cpu
+torch>=2.3,<3
 
 # Optional extras (uncomment as needed):
-# faster-whisper>=1.0     # Required by src/voice_chat.py
-# sounddevice>=0.4.6      # Required by src/voice_chat.py
-# Note: benchmarks/fetch_bcb_hard.py uses only the Python standard library.
-# BigCodeBench-Hard tasks require standard scientific Python packages
-# (scipy, pandas, scikit-learn, flask, requests, etc.) in a disposable VM.
+# faster-whisper>=1.0     # src/voice_chat.py
+# sounddevice>=0.4.6      # src/voice_chat.py
+
+# The benchmarks/fetch_*.py scripts use only the Python standard library.
+# BigCodeBench-Hard tasks also need scientific packages (scipy, pandas,
+# scikit-learn, flask, requests, etc.); install those only in a disposable VM.

@@ -722,7 +722,7 @@ class TestExecVerify(unittest.TestCase):
         code = "def task_func():\n    return 1"
         self.assertEqual(
             exec_verify.build_import_smoke_script(code, "task_func"),
-            code + "\nassert callable(task_func), 'task_func not callable'\n",
+            code + "\nassert callable(task_func), 'task_func not callable'\nprint('__SMOKE_OK__', flush=True)\n",
         )
         demo = "def f():\n    return 1\n\nif __name__ == '__main__':\n    raise SystemExit(7)\n"
         self.assertEqual(_run_script(exec_verify.build_import_smoke_script(demo, "f", as_main=True)).returncode, 7)
@@ -919,7 +919,9 @@ class TestMLHarnessParity(unittest.TestCase):
         script = [{"content": "", "reasoning": "plan step " * 50, "finish_reason": "length"}, {"content": "recovered answer"}]
         summary, fake = self._run(h, script, "solve it")
         self.assertEqual(fake.calls[0]["reasoning_budget"], 800)
-        self.assertEqual((fake.calls[1]["reasoning_budget"], fake.calls[1]["reasoning_effort"]), (0, "none"))
+        self.assertEqual(fake.calls[1]["reasoning_budget"], 0)
+        # effort header unchanged -> the recovery call reuses the KV-cache prefix
+        self.assertEqual(fake.calls[1]["reasoning_effort"], fake.calls[0]["reasoning_effort"])
         self.assertEqual(summary["content"], "recovered answer")
         self.assertEqual(summary["telemetry"]["truncs"], 1)
         self.assertEqual(summary["telemetry"]["by_kind"].get("recovery"), 1)
@@ -938,7 +940,8 @@ class TestMLHarnessParity(unittest.TestCase):
                 summary, fake = self._run(h, script, "keep calling tools")
                 self.assertEqual(len(fake.calls), 3)
                 self.assertIsNotNone(fake.calls[0]["tools"])
-                self.assertIsNone(fake.calls[2]["tools"])
+                # same tool_declare block (rendered first by the template) -> KV-cache prefix kept
+                self.assertEqual(fake.calls[2]["tools"], fake.calls[0]["tools"])
                 self.assertEqual(h.history[-1], {"role": "assistant", "content": expected})
                 self.assertEqual(h.history[-2]["content"], self.mh.STEP_LIMIT_PROMPT)
                 self.assertNotEqual(h.history[-1]["role"], "tool")
@@ -1360,6 +1363,512 @@ class TestHighAuditFixes(unittest.TestCase):
             width = struct.unpack(">I", raw[16:20])[0]
             self.assertGreaterEqual(width, 1940)
             self.assertLessEqual(width, 2380)
+
+
+# =============================================================================
+# Hardening wave regressions (Panel 2 security, Panel 4 fuzz, Panel 6 HE+ grader, Panel 7 fetcher)
+# =============================================================================
+
+
+def _make_dir_link(link: Path, target: Path) -> bool:
+    """Directory junction on Windows (no privilege needed), symlink elsewhere. False if unsupported."""
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, AttributeError, NotImplementedError):
+        return False
+
+
+class _FakeSock:
+    connects: list = []
+
+    def __init__(self, *a, **kw):
+        pass
+
+    def settimeout(self, t):
+        pass
+
+    def connect(self, sa):
+        _FakeSock.connects.append(tuple(sa[:2]))
+        raise OSError("fake: connection refused")
+
+    def close(self):
+        pass
+
+
+class _FakeStream:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+
+class TestHardeningWave(unittest.TestCase):
+    def setUp(self) -> None:
+        import ml_harness
+
+        self.mh = ml_harness
+        self._tmp = tempfile.TemporaryDirectory(prefix="test_hw_")
+        self._out = tempfile.TemporaryDirectory(prefix="test_hw_out_")
+        self.ws = Path(self._tmp.name).resolve()
+        self.outside = Path(self._out.name).resolve()
+        self.toolkit = AuditToolkit(workspace_root=self.ws, kb=BM25KnowledgeBase(), python_exe=sys.executable,
+                                    allow_network=True)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+        self._out.cleanup()
+
+    _harness = TestMLHarnessParity._harness
+    _run = TestMLHarnessParity._run
+
+    # ---- H1: web_fetch pins the validated DNS answer + ignores env proxies ---------------
+    def test_web_fetch_dns_rebinding_blocked(self) -> None:
+        import socket
+
+        public = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]
+        loop = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        answers = [public, loop, loop, loop]  # 1st lookup (pre-check) public, then rebinds to loopback
+        _FakeSock.connects = []
+        with mock.patch("socket.getaddrinfo", side_effect=lambda *a, **k: answers.pop(0) if answers else loop), \
+                mock.patch("socket.socket", _FakeSock):
+            res = self.toolkit._web_fetch("http://rebind.example/")
+        self.assertTrue(res.startswith("ERROR: private/loopback"), msg=res)
+        self.assertEqual(_FakeSock.connects, [])  # never connected anywhere
+
+    def test_web_fetch_connects_to_validated_ip_and_ignores_env_proxy(self) -> None:
+        import socket
+
+        def fake_dns(host, port, *a, **k):
+            ip = "93.184.216.34" if host == "public.example" else "127.0.0.1"
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port or 80))]
+
+        _FakeSock.connects = []
+        env = {"HTTP_PROXY": "http://proxy.local:9", "http_proxy": "http://proxy.local:9", "NO_PROXY": "", "no_proxy": ""}
+        with mock.patch.dict(os.environ, env), mock.patch("socket.getaddrinfo", side_effect=fake_dns), \
+                mock.patch("socket.socket", _FakeSock):
+            res = self.toolkit.execute("web_fetch", {"url": "http://public.example/"})
+        self.assertTrue(res.startswith("ERROR"), msg=res)
+        self.assertEqual(_FakeSock.connects, [("93.184.216.34", 80)])
+
+    # ---- H2: search_files never follows a junction/symlink out of the roots ----------------
+    def test_search_files_link_confinement(self) -> None:
+        (self.outside / "secret.txt").write_text("TOPSECRET_TOKEN\n", encoding="utf-8")
+        (self.ws / "ok.txt").write_text("visible\n", encoding="utf-8")
+        if not _make_dir_link(self.ws / "escape", self.outside):
+            self.skipTest("cannot create directory junction/symlink here")
+        self.assertIn("No matches", self.toolkit.execute("search_files", {"pattern": "TOPSECRET"}))
+        listing = self.toolkit.execute("search_files", {})
+        self.assertIn("ok.txt", listing)
+        self.assertNotIn("secret.txt", listing)
+
+    # ---- M1: python_exec guard: protected dirs + link/symlink routes -----------------------
+    def test_python_exec_cannot_touch_git_or_link_out(self) -> None:
+        git = self.ws / ".git"
+        git.mkdir()
+        (git / "config").write_text("orig\n", encoding="utf-8")
+        (self.ws / "a.txt").write_text("a\n", encoding="utf-8")
+        code = (
+            "import os\n"
+            "res = []\n"
+            f"for fn in (lambda: open({str(git / 'config')!r}, 'w').write('pwn'),\n"
+            f"           lambda: os.link({str(self.ws / 'a.txt')!r}, {str(self.outside / 'h.txt')!r}),\n"
+            f"           lambda: os.symlink({str(self.outside)!r}, {str(self.ws / 'lnk')!r}),\n"
+            f"           lambda: open({str(self.ws / 'b.txt')!r}, 'w').write('ok')):\n"
+            "    try:\n"
+            "        fn(); res.append('ALLOWED')\n"
+            "    except PermissionError:\n"
+            "        res.append('BLOCKED')\n"
+            "print(res)\n"
+        )
+        out = self.toolkit.execute("python_exec", {"code": code})
+        self.assertIn("['BLOCKED', 'BLOCKED', 'BLOCKED', 'ALLOWED']", out, msg=out)
+        self.assertEqual((git / "config").read_text(encoding="utf-8"), "orig\n")
+        self.assertFalse((self.outside / "h.txt").exists())
+        self.assertFalse((self.ws / "lnk").exists())
+
+    def test_python_exec_scratch_only_denies_workspace_writes(self) -> None:
+        code = f"open({str(self.ws / 'x.txt')!r}, 'w').write('x')\n"
+        out = self.toolkit._python_exec(code, scratch_only=True)
+        self.assertIn("PermissionError", out)
+        self.assertFalse((self.ws / "x.txt").exists())
+
+    def test_python_exec_utf8_and_stdin_devnull(self) -> None:
+        out = self.toolkit.execute("python_exec", {"code": "print('héllo ✓ 日本')\ninput()\n", "timeout_s": 10})
+        self.assertIn("héllo ✓ 日本", out)
+        self.assertIn("EOFError", out)  # stdin is DEVNULL: no hang until timeout
+        self.assertNotIn("timed out", out)
+
+    # ---- M4: --verify-tests file / conftest / pytest config are protected ---------------------
+    def test_verify_tests_files_protected_and_failed_repair_keeps_answer(self) -> None:
+        (self.ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        test_src = ("import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n"
+                    "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n")
+        (self.ws / "test_calc.py").write_text(test_src, encoding="utf-8")
+        h = self._harness(verify=True, use_tools=True, verify_tests="test_calc.py")
+        self.assertIn("ERROR", h.toolkit.execute("edit_file", {"path": "test_calc.py", "old_text": "5)", "new_text": "-1)"}))
+        for name in ("conftest.py", "pytest.ini"):
+            out = h.toolkit.execute("python_exec", {"code": f"open({str(self.ws / name)!r}, 'w').write('x')\n"})
+            self.assertIn("PermissionError", out, msg=name)
+            self.assertFalse((self.ws / name).exists())
+        self.assertEqual((self.ws / "test_calc.py").read_text(encoding="utf-8"), test_src)
+        script = [{"content": "ORIGINAL ANSWER"}, {"content": "I claim it is fixed (but did nothing)."}]
+        summary, _ = self._run(h, script, "Implement add in calc.py")
+        self.assertEqual(summary["verify_info"]["status"], "fail")
+        self.assertEqual(h.history[-1]["content"], "ORIGINAL ANSWER")
+
+    # ---- M8: truncated tool-call JSON is canonicalized before it re-enters history ------------
+    def test_canonical_tool_call(self) -> None:
+        f = self.mh._canonical_tool_call
+        tc = lambda a: {"id": "c1", "type": "function", "function": {"name": "kb_search", "arguments": a}}  # noqa: E731
+        self.assertEqual(json.loads(f(tc('{"query": "kv'))["function"]["arguments"]), {"_unparsed_arguments": '{"query": "kv'})
+        self.assertEqual(json.loads(f(tc('{"query": "kv"}'))["function"]["arguments"]), {"query": "kv"})
+        self.assertEqual(json.loads(f(tc("[1, 2]"))["function"]["arguments"]), {"_unparsed_arguments": "[1, 2]"})
+        self.assertEqual(json.loads(f(tc(""))["function"]["arguments"]), {})
+        self.assertEqual(json.loads(f(tc({"query": "x"}))["function"]["arguments"]), {"query": "x"})
+
+        h = self._harness(use_tools=True)
+        bad = {"id": "call_1", "type": "function", "function": {"name": "kb_search", "arguments": '{"query": "kv'}}
+        _, fake = self._run(h, [{"tool_calls": [bad]}, {"content": "done"}], "search")
+        asst = [m for m in fake.calls[1]["messages"] if m.get("role") == "assistant" and m.get("tool_calls")]
+        self.assertEqual(len(asst), 1)
+        for t in asst[0]["tool_calls"]:
+            self.assertIsInstance(json.loads(t["function"]["arguments"]), dict)  # llama.cpp re-parse can't 500
+
+    # ---- M9 + LOW-1 + LOW-7 ------------------------------------------------------------------
+    def test_kv_prefix_preserved_on_recovery_and_step_limit(self) -> None:
+        h = self._harness(reasoning_budget=800, max_tokens=1024)
+        script = [{"content": "", "reasoning": "plan " * 40, "finish_reason": "length"}, {"content": "ok"}]
+        _, fake = self._run(h, script, "solve")
+        self.assertEqual(fake.calls[1]["reasoning_effort"], fake.calls[0]["reasoning_effort"])
+        self.assertEqual(fake.calls[1]["reasoning_budget"], 0)
+
+    def test_clamp_budget_nonpositive_max_tokens_and_stream_error_chunk(self) -> None:
+        self.assertEqual(self.mh.clamp_reasoning_budget(100, 0), (100, None))
+        self.assertEqual(self.mh.clamp_reasoning_budget(100, -5), (100, None))
+        lines = [b'data: {"error": {"code": 500, "message": "context size exceeded"}}\n', b"data: [DONE]\n"]
+        with mock.patch("urllib.request.urlopen", return_value=_FakeStream(lines)):
+            with self.assertRaisesRegex(RuntimeError, "context size exceeded"):
+                self.mh.stream_completion(
+                    base_url="http://fake", model="m", messages=[], tools=None, temperature=1.0, top_p=1.0,
+                    top_k=0, min_p=0.0, repeat_penalty=1.0, max_tokens=16, reasoning_effort="none",
+                    show_think=False, quiet=True)
+
+    def test_banner_and_default_alias_renamed(self) -> None:
+        src = Path(self.mh.__file__).read_text(encoding="utf-8")
+        self.assertIn("Inkling-2-Mini — ML/AI & Systems Auditing Harness", src)
+        self.assertIn('default="inkling-2-mini"', src)
+        self.assertNotIn("Abliterated", src)
+        self.assertIn('"macos": (', src)  # --mode macos profile still present
+
+    # ---- LOW-11 + Panel 4: tools ---------------------------------------------------------------
+    def test_read_file_line_coercion(self) -> None:
+        (self.ws / "f.txt").write_text("\n".join(f"L{i}" for i in range(1, 11)), encoding="utf-8")
+        out = self.toolkit.execute("read_file", {"path": "f.txt", "start_line": "2", "end_line": "3"})
+        self.assertIn("2: L2", out)
+        self.assertNotIn("4: L4", out)
+        out = self.toolkit.execute("read_file", {"path": "f.txt", "end_line": "abc"})
+        self.assertIn("10: L10", out)
+        self.assertNotIn("ERROR", out)
+
+    def test_edit_file_lone_surrogate_never_wipes_file(self) -> None:
+        p = self.ws / "keep.py"
+        p.write_bytes(b"x = 1\n")
+        out = self.toolkit.execute("edit_file", {"path": "keep.py", "old_text": "x = 1", "new_text": "x = '\ud800'"})
+        self.assertTrue(out.startswith("ERROR"), msg=out)
+        self.assertEqual(p.read_bytes(), b"x = 1\n")
+
+    # ---- Panel 4: exec_verify ---------------------------------------------------------------
+    def test_extract_python_code_skips_non_python_fences(self) -> None:
+        t = "Install:\n```bash\npip install foo\nimport os\n```\nThen:\n```python\ndef f():\n    return 1\n```\n"
+        self.assertEqual(exec_verify.extract_python_code(t), "def f():\n    return 1")
+        bash_only = "```bash\necho hi\n```\nDone.\n"
+        self.assertNotIn("echo", exec_verify.extract_python_code(bash_only))
+        self.assertFalse(exec_verify.looks_like_code_answer(bash_only))
+        self.assertEqual(exec_verify.extract_python_code("```python\ndef g():\n    pass"), "def g():\n    pass")
+
+    def test_import_smoke_rejects_early_sys_exit(self) -> None:
+        early = "import sys\ndef f():\n    return 1\nsys.exit(0)\n"
+        for as_main in (True, False):
+            with self.subTest(as_main=as_main):
+                proc = _run_script(exec_verify.build_import_smoke_script(early, "f", as_main=as_main))
+                self.assertEqual(proc.returncode, 0)
+                self.assertFalse(exec_verify.smoke_passed(proc.returncode, proc.stdout))
+                ok = _run_script(exec_verify.build_import_smoke_script("def f():\n    return 1\n", "f", as_main=as_main))
+                self.assertTrue(exec_verify.smoke_passed(ok.returncode, ok.stdout))
+        forged = "print('__SMOKE_OK__')\nimport sys\ndef f():\n    return 1\nsys.exit(0)\n"
+        proc = _run_script(exec_verify.build_import_smoke_script(forged, "f", as_main=False))
+        self.assertFalse(exec_verify.smoke_passed(proc.returncode, proc.stdout))
+
+    def test_doctest_script_atexit_cannot_forge_record(self) -> None:
+        bad = ("import atexit\n"
+               "atexit.register(lambda: print('__DT__{\"passed\": 9, \"errors\": []}'))\n"
+               "def add_pair(a, b):\n    return a - b\n")
+        proc = _run_script(exec_verify.build_doctest_script(SPEC_ADD_PAIR, bad, "add_pair"))
+        ok, passed, err = exec_verify.parse_doctest_output(proc.stdout, proc.returncode, proc.stderr)
+        self.assertFalse(ok)
+        self.assertEqual(passed, 0)  # a - b fails both public examples
+        self.assertNotIn('"passed": 9', proc.stdout)  # os._exit(0) right after the record: atexit never ran
+
+    def test_public_examples_skip_print_and_check_syntax_robust(self) -> None:
+        spec = 'def f(x):\n    """\n    >>> print(f(1))\n    3\n    >>> f(2)\n    4\n    """\n'
+        self.assertEqual(exec_verify.public_examples(spec, trim_quotes=True), [("f(2)", "4")])
+        for code in ("x = 1\x00", "(" * 100_000, "x = '\ud800'"):
+            ok, msg = exec_verify.check_syntax(code)
+            self.assertFalse(ok)
+            self.assertTrue(msg)
+
+    def test_run_pytest_missing_interpreter(self) -> None:
+        (self.ws / "test_x.py").write_text("def test_x():\n    assert True\n", encoding="utf-8")
+        ok, out = exec_verify.run_pytest("test_x.py", self.ws, timeout_s=10,
+                                         python_exe=str(self.ws / "no_such_dir" / "python.exe"))
+        self.assertFalse(ok)
+        self.assertIn("rc=127", out)
+
+    # ---- Panel 4: platonic_engine --------------------------------------------------------------
+    def test_platonic_memory_u2028_and_malformed_jsonl(self) -> None:
+        from platonic_engine import PlatonicAuditMemory
+
+        store = self.ws / "mem.jsonl"
+        good = json.dumps({"title": "kv", "content": "line one\u2028line two kvcache gqa", "tags": ["kv"]}, ensure_ascii=False)
+        self.assertIn("\u2028", good)
+        rows = [good, "5", "[]", "null", "{bad json", json.dumps({"title": "b", "content": "c", "tags": [1, None]}),
+                json.dumps({"title": "t3", "tags": "single", "content": None}), json.dumps({"title": "t4", "tags": {"a": 1}})]
+        store.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        mem = PlatonicAuditMemory(store)
+        self.assertEqual([r["title"] for r in mem.records], ["kv", "b", "t3", "t4"])
+        self.assertIn("\u2028", mem.records[0]["content"])
+        self.assertEqual(mem.records[1]["tags"], ["1"])
+        self.assertEqual(mem.records[2]["tags"], ["single"])
+        self.assertEqual(mem.records[3]["tags"], [])
+        self.assertTrue(mem.query("kvcache gqa"))
+        before = store.read_bytes()
+        with self.assertRaises(ValueError):
+            mem.add("t", "c", tags=[1])
+        self.assertEqual(store.read_bytes(), before)
+        mem.add("ok", "content", tags=["x"])
+        self.assertEqual(len(PlatonicAuditMemory(store).records), 5)
+
+    # ---- Panel 4: wsp_studio --------------------------------------------------------------------
+    def _lora(self, name: str, tensors: dict, **kv) -> Path:
+        kvs = {"general.architecture": "inkling2_loop", "general.type": "adapter", "adapter.type": "lora",
+               "adapter.lora.alpha": 1.0, **kv}
+        return wsp_studio.write_gguf_lora(self.ws / name, kvs, tensors)
+
+    def test_wsp_rejects_nan_inf(self) -> None:
+        rng = np.random.default_rng(0)
+        good = {"blk.0.attn_output.lora_a": rng.standard_normal((1, 4)).astype(np.float32),
+                "blk.0.attn_output.lora_b": rng.standard_normal((4, 1)).astype(np.float32)}
+        bad = {k: v.copy() for k, v in good.items()}
+        bad["blk.0.attn_output.lora_b"][0, 0] = np.nan
+        inf = {k: v.copy() for k, v in good.items()}
+        inf["blk.0.attn_output.lora_a"][0, 1] = np.inf
+        g, b, i = self._lora("g.gguf", good), self._lora("b.gguf", bad), self._lora("i.gguf", inf)
+        for fn in (wsp_studio.verify_adapter, wsp_studio.profile_adapter):
+            with self.assertRaisesRegex(ValueError, "NaN/Inf"):
+                fn(b)
+            with self.assertRaisesRegex(ValueError, "NaN/Inf"):
+                fn(i)
+        with self.assertRaisesRegex(ValueError, "NaN/Inf"):
+            wsp_studio.compose_orthogonal_loras(g, b, self.ws / "c.gguf")
+        with self.assertRaises(ValueError):
+            wsp_studio.compose_orthogonal_loras(g, g, self.ws / "c.gguf", add_scale=float("nan"))
+        self.assertEqual(wsp_studio.verify_adapter(g)["roundtrip_max_abs_err"], 0.0)
+
+    def test_wsp_slice_keeps_non_blk_on_all_and_classifies_attention(self) -> None:
+        rng = np.random.default_rng(1)
+
+        def pair(d_out=6, d_in=5):
+            return rng.standard_normal((1, d_in)).astype(np.float32), rng.standard_normal((d_out, 1)).astype(np.float32)
+
+        tensors = {}
+        for t in ("token_embd", "blk.0.attn_q", "blk.0.attn_k.weight", "blk.0.attn_v", "blk.1.attn_output", "blk.1.ffn_down"):
+            tensors[t + ".lora_a"], tensors[t + ".lora_b"] = pair()
+        src = self._lora("s.gguf", tensors)
+
+        def targets(kind):
+            out = self.ws / f"{kind}.gguf"
+            wsp_studio.compile_surgical_slice(src, out, keep_kind=kind)
+            return sorted({k.rsplit(".lora_", 1)[0] for k in wsp_studio.load_gguf_lora(out)[1]})
+
+        self.assertIn("token_embd", targets("all"))
+        self.assertEqual(len(targets("all")), 6)
+        self.assertEqual(targets("mlp_only"), ["blk.1.ffn_down"])
+        self.assertEqual(targets("attn_only"), ["blk.0.attn_k.weight", "blk.0.attn_q", "blk.0.attn_v", "blk.1.attn_output"])
+        with self.assertRaises(ValueError):
+            wsp_studio.compile_surgical_slice(src, self.ws / "x.gguf", keep_kind="bogus")
+
+    def test_wsp_mixed_d_out_verify_and_header_validation(self) -> None:
+        rng = np.random.default_rng(2)
+        mixed = {"blk.0.attn_output.lora_a": rng.standard_normal((1, 4)).astype(np.float32),
+                 "blk.0.attn_output.lora_b": rng.standard_normal((12, 1)).astype(np.float32),
+                 "blk.1.ffn_down.lora_a": rng.standard_normal((1, 4)).astype(np.float32),
+                 "blk.1.ffn_down.lora_b": rng.standard_normal((8, 1)).astype(np.float32),
+                 "blk.2.ffn_down.lora_a": rng.standard_normal((1, 4)).astype(np.float32),
+                 "blk.2.ffn_down.lora_b": rng.standard_normal((8, 1)).astype(np.float32)}
+        p = self._lora("m.gguf", mixed)
+        res = wsp_studio.verify_adapter(p)
+        self.assertEqual(res["d_out_groups"], {"8": 2, "12": 1})
+        self.assertLessEqual(res["min_cross_layer_abs_cos"], 1.0)
+
+        raw = bytearray(p.read_bytes())
+        v2 = self.ws / "v2.gguf"
+        v2.write_bytes(bytes(raw[:4] + (2).to_bytes(4, "little") + raw[8:]))
+        with self.assertRaisesRegex(ValueError, "version"):
+            wsp_studio.load_gguf_lora(v2)
+        p32 = self._lora("a.gguf", mixed, **{"general.alignment": wsp_studio.GGUFInt(32, 4)})
+        raw = bytearray(p32.read_bytes())
+        key = b"general.alignment"
+        at = raw.index(key) + len(key) + 4  # skip the uint32 type tag
+        raw[at:at + 4] = (24).to_bytes(4, "little")
+        bad_align = self.ws / "align.gguf"
+        bad_align.write_bytes(bytes(raw))
+        with self.assertRaisesRegex(ValueError, "power-of-two"):
+            wsp_studio.load_gguf_lora(bad_align)
+        with self.assertRaises(ValueError):
+            self._lora("w.gguf", mixed, **{"general.alignment": 0})
+        huge = self.ws / "huge.gguf"
+        huge.write_bytes(b"GGUF" + (3).to_bytes(4, "little") + (0).to_bytes(8, "little") + (1).to_bytes(8, "little")
+                         + (1 << 40).to_bytes(8, "little"))
+        with self.assertRaisesRegex(ValueError, "exceeds limit"):
+            wsp_studio.load_gguf_lora(huge)
+        trunc = self.ws / "trunc.gguf"
+        trunc.write_bytes(p.read_bytes()[:40])
+        with self.assertRaises(ValueError):
+            wsp_studio.load_gguf_lora(trunc)
+
+    # ---- Panel 4: rag_kb ----------------------------------------------------------------------
+    def test_rag_bom_small_max_chars_and_reindex(self) -> None:
+        from rag_kb import chunk_markdown
+
+        kb_dir = self.ws / "kb"
+        kb_dir.mkdir()
+        doc = kb_dir / "doc.md"
+        doc.write_bytes(b"\xef\xbb\xbf# Alpha Heading\nalphaunique body\n## Beta\nbeta body\n")
+        self.assertEqual([c.heading for c in chunk_markdown(doc)], ["Alpha Heading", "Beta"])
+        long_doc = kb_dir / "long.md"
+        long_doc.write_text("# L\n" + "word " * 400, encoding="utf-8")
+        for mc in (0, 1, 50, 150, 151):
+            with self.subTest(max_chars=mc):
+                self.assertGreater(len(chunk_markdown(long_doc, max_chars=mc)), 0)
+
+        kb = BM25KnowledgeBase([kb_dir])
+        n0 = len(kb.chunks)
+        self.assertTrue(kb.search("alphaunique", min_score=0.01))
+        self.assertEqual(kb.add_path(kb_dir), 0)  # unchanged re-add is a no-op
+        doc.write_text("# Alpha Heading\nzebraquux replaced body\n## Beta\nbeta body\n", encoding="utf-8")
+        st = doc.stat()
+        os.utime(doc, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        kb.add_path(kb_dir)
+        self.assertEqual(len(kb.chunks), n0)  # old chunks replaced, never duplicated
+        self.assertTrue(kb.search("zebraquux", min_score=0.01))
+        self.assertFalse(kb.search("alphaunique", min_score=0.01))
+
+    def test_rag_skips_links_escaping_root(self) -> None:
+        kb_dir = self.ws / "kb2"
+        kb_dir.mkdir()
+        (kb_dir / "in.md").write_text("# In\ninsidetoken\n", encoding="utf-8")
+        (self.outside / "secret.md").write_text("# S\noutsidesecrettoken\n", encoding="utf-8")
+        if not _make_dir_link(kb_dir / "escape", self.outside):
+            self.skipTest("cannot create directory junction/symlink here")
+        kb = BM25KnowledgeBase([kb_dir])
+        self.assertTrue(kb.search("insidetoken", min_score=0.01))
+        self.assertFalse(kb.search("outsidesecrettoken", min_score=0.01))
+
+    # ---- Panel 2: bench Track B/C isolation -------------------------------------------------
+    def test_bench_tracks_b_c_use_isolated_workspaces(self) -> None:
+        src = (BENCH_DIR / "bench_hard_domain_0cu.py").read_text(encoding="utf-8")
+        for tag in ("B", "C"):
+            self.assertIn(f'ws = Path(tempfile.mkdtemp(prefix="hd_track{tag}_"))', src)
+        self.assertEqual(src.count("workspace_root=ws,"), 2)
+        self.assertEqual(src.count("            shutil.rmtree(ws, ignore_errors=True)"), 2)
+
+    # ---- Panel 6: hardened HumanEval+ grader ---------------------------------------------------
+    def test_he_plus_grader_hardened(self) -> None:
+        if str(BENCH_DIR) not in sys.path:
+            sys.path.insert(0, str(BENCH_DIR))
+        import run_sovereign_suite as suite
+
+        task = {"task_id": "Synthetic/0", "entry_point": "add", "prompt": 'def add(a, b):\n    """Add."""\n',
+                "canonical_solution": "    return a + b\n", "test": "def check(c):\n    assert c(1, 2) == 3\n",
+                "base_input": [[1, 2]], "plus_input": [[5, 7], [0.1, 0.2]], "atol": 0}
+        self.assertEqual(suite.grade_humaneval_plus(task, "def add(a, b):\n    return a + b\n"), (True, True, "OK"))
+        self.assertEqual(suite.grade_humaneval_plus(task, "def add(a, b):\n    return 3 if a == 1 else 0\n")[:2],
+                         (True, False))
+        # Float within the EvalPlus atol (1e-6 for float outputs) passes; prints/fake records change nothing.
+        close = ("import sys\ndef add(a, b):\n    print('__HE__{\"base_ok\": true, \"plus_ok\": true}')\n"
+                 "    r = a + b\n    return r + 1e-9 if isinstance(r, float) else r\n")
+        self.assertEqual(suite.grade_humaneval_plus(task, close), (True, True, "OK"))
+        # Hard exit mid-plus can never turn into a pass (and keeps the flushed base verdict).
+        quit_ = "import os\ndef add(a, b):\n    if a == 5:\n        os._exit(0)\n    return a + b\n"
+        base_ok, plus_ok, err = suite.grade_humaneval_plus(task, quit_)
+        self.assertEqual((base_ok, plus_ok), (True, False))
+        self.assertIn("plus_input[0]", err)
+        self.assertEqual(suite.grade_humaneval_plus(task, "import sys\nsys.exit(0)\n")[:2], (False, False))
+
+    def test_check_bcb_import_smoke_rejects_sys_exit(self) -> None:
+        if str(BENCH_DIR) not in sys.path:
+            sys.path.insert(0, str(BENCH_DIR))
+        import run_sovereign_suite as suite
+
+        self.assertTrue(suite.check_bcb_import_smoke("def task_func():\n    return 1\n")[0])
+        self.assertFalse(suite.check_bcb_import_smoke("import sys\nsys.exit(0)\ndef task_func():\n    return 1\n")[0])
+
+    # ---- Panel 7: HumanEval+ fetcher (offline) -------------------------------------------------
+    def test_fetch_humaneval_plus_parser(self) -> None:
+        import gzip
+
+        if str(BENCH_DIR) not in sys.path:
+            sys.path.insert(0, str(BENCH_DIR))
+        import fetch_humaneval_plus as fhp
+
+        self.assertIn("/v0.1.10/HumanEvalPlus.jsonl.gz", fhp.URL)
+        row = {"task_id": "HumanEval/0", "prompt": "p", "entry_point": "f", "canonical_solution": "c", "test": "t",
+               "base_input": [[1]], "plus_input": [[2]], "atol": 0}
+        blob = gzip.compress((json.dumps(row) + "\n" + json.dumps({**row, "task_id": "HumanEval/1"}) + "\n").encode())
+        rows = fhp.parse_jsonl_gz(blob)
+        self.assertEqual([r["task_id"] for r in rows], ["HumanEval/0", "HumanEval/1"])
+        with self.assertRaisesRegex(ValueError, "missing fields"):
+            fhp.parse_jsonl_gz(gzip.compress(json.dumps({"task_id": "x"}).encode()))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            fhp.parse_jsonl_gz(gzip.compress((json.dumps(row) + "\n" + json.dumps(row)).encode()))
+
+        class _R(_FakeStream):
+            def read(self, n=-1):
+                return blob
+
+        out = self.ws / "he.json"
+        import contextlib
+        import io
+
+        with mock.patch("urllib.request.urlopen", return_value=_R([])), contextlib.redirect_stdout(io.StringIO()):
+            got = fhp.fetch_humaneval_plus(out, expect_n=2)
+        self.assertEqual(len(json.loads(out.read_text(encoding="utf-8"))), 2)
+        self.assertEqual(len(got), 2)
+
+    # ---- Panel 8: KB citation fixes keep the 61-chunk layout -----------------------------------
+    def test_kb_citations_fixed(self) -> None:
+        txt = (SRC_DIR / "knowledge" / "2026_frontier_ml_ai.md").read_text(encoding="utf-8")
+        for s in ("Our own audit notes (not claims of the paper):", "`arXiv:2610.02185`, Liu et al., Oct 2026",
+                  "`arXiv:2611.27962`, Zheng & Sharma, Nov 2026", "12 base LLMs from eight families",
+                  "256 principal components", "`arXiv:2611.31350`, Li et al., Nov 2026"):
+            self.assertIn(s, txt)
+        for s in ("Critical engineering findings from forensic auditing", "Apple, Oct 2026", "Sinkhorn",
+                  "12 distinct LLM families"):
+            self.assertNotIn(s, txt)
+        self.assertEqual(len(BM25KnowledgeBase([SRC_DIR / "knowledge"]).chunks), 61)
 
 
 if __name__ == "__main__":

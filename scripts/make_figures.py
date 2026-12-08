@@ -44,6 +44,7 @@ ASSETS_DIR = REPO_ROOT / "assets"
 
 DPI = 300
 WIDTH_IN = 7.2
+FOOTER_PT = 9.2
 N_BOOT = 5000
 SEED = 42
 Z95 = 1.95996  # same constant as the benchmark runners
@@ -169,6 +170,15 @@ def mcnemar_p(pos: int, neg: int) -> float:
     return min(1.0, 2.0 * sum(math.comb(n, i) for i in range(min(pos, neg) + 1)) / 2**n)
 
 
+def holm(pvals: list[float]) -> list[float]:
+    """Holm step-down adjusted p-values, returned in input order."""
+    adjusted, running = [0.0] * len(pvals), 0.0
+    for rank, i in enumerate(sorted(range(len(pvals)), key=pvals.__getitem__)):
+        running = max(running, min(1.0, (len(pvals) - rank) * pvals[i]))
+        adjusted[i] = running
+    return adjusted
+
+
 def boot_ci(n: int, stat) -> tuple[float, float]:
     """Percentile bootstrap over task indices (5,000 resamples, seed 42)."""
     rng = random.Random(SEED)
@@ -254,12 +264,12 @@ def runner_settings() -> dict:
     }
 
 
-def verify_domain(suite: dict) -> dict:
+def verify_domain(suite: dict, max_tokens: int) -> dict:
     dk = suite["domain_knowledge"]
     ids = [t["id"] for t in dk["arms"]["raw_base"]["tasks"]]
     check(len(ids) == dk["n_tasks"], "domain n_tasks")
     out = {"n": len(ids), "arms": {}}
-    vectors = {}
+    vectors, ceiling = {}, []
     for arm in ("raw_base", "harness_kb"):
         rec = dk["arms"][arm]
         tasks = by_key(rec["tasks"], "id", ids)
@@ -279,14 +289,25 @@ def verify_domain(suite: dict) -> dict:
             sub = [int(t["passed"]) for t in tasks if t["domain"] == key]
             groups[label] = (sum(sub), len(sub))
         check(sum(n for _, n in groups.values()) == len(vec), "unmapped domain key")
-        out["arms"][arm] = {"groups": {"All": (sum(vec), len(vec)), **groups}, "markers": (hit, total)}
+        out["arms"][arm] = {"groups": {"All": (sum(vec), len(vec)), **groups}, "markers": (hit, total),
+                            "exact": rec["exact_all_3"]}
+        if arm == "raw_base":
+            ceiling = [t["tokens"] >= max_tokens for t in tasks]
     out["paired"] = verify_paired(
         paired(vectors["raw_base"], vectors["harness_kb"]), dk["paired_vs_raw_base"], "domain paired"
     )
+    keep = [i for i, hit_limit in enumerate(ceiling) if not hit_limit]
+    out["ceiling"] = {
+        "max_tokens": max_tokens,
+        "hits": sum(ceiling),
+        "raw": sum(vectors["raw_base"][i] for i in keep),
+        "kb": sum(vectors["harness_kb"][i] for i in keep),
+        "paired": paired([vectors["raw_base"][i] for i in keep], [vectors["harness_kb"][i] for i in keep]),
+    }
     return out
 
 
-def verify_humaneval(suite: dict) -> dict:
+def verify_humaneval(suite: dict, budget: int) -> dict:
     he = suite["humaneval_plus"]
     ids = [t["task_id"] for t in he["arms"]["raw_base_low"]["tasks"]]
     check(len(ids) == he["n_tasks"], "HumanEval n_tasks")
@@ -318,6 +339,19 @@ def verify_humaneval(suite: dict) -> dict:
                 he["paired_comparisons"][f"harness_vs_{ref}"][stored_key],
                 f"HE vs {ref} {suite_key}",
             )
+    family = list(out["paired"])  # {vs high, vs low} x {HE, HE+}
+    check(len(family) == 4, "Holm family size")
+    out["holm"] = dict(zip(family, holm([out["paired"][key]["p"] for key in family])))
+
+    # Noise floor: one-call harness tasks whose raw high-effort run stayed under the thinking budget.
+    high = by_key(he["arms"]["raw_base_high"]["tasks"], "task_id", ids)
+    harness = by_key(he["arms"]["harness_budget_exec"]["tasks"], "task_id", ids)
+    same = [(a, b) for a, b in zip(high, harness) if b["llm_calls"] == 1 and a["total_tokens"] < budget]
+    out["noise"] = {
+        "n": len(same),
+        **{k: sum(a[f"{k}_passed"] == b[f"{k}_passed"] for a, b in same) for k in ("base", "plus")},
+        "tokens": sum(a["total_tokens"] == b["total_tokens"] for a, b in same),
+    }
     return out
 
 
@@ -337,7 +371,8 @@ def verify_bcb(suite: dict, powered: dict) -> dict:
         close(trunc, rec["length_truncations"], f"BCB {arm} truncations")
         close(tokens, rec["total_completion_tokens"], f"BCB {arm} tokens")
         close(round(tokens / rec["wall_s"], 1), rec["agg_gen_tps"], f"BCB {arm} aggregate tok/s")
-        arms[arm] = {"vec": v, "passed": sum(v), "trunc": trunc, "agg_tps": rec["agg_gen_tps"]}
+        arms[arm] = {"vec": v, "passed": sum(v), "trunc": trunc, "agg_tps": rec["agg_gen_tps"],
+                     "tokens": tokens, "cut": [t["finish_reason"] == "length" for t in tasks]}
     for name, stored in powered["bcb_hard"]["pairwise_pass"].items():
         cand, ref = name.split("_minus_")
         verify_paired(paired(arms[ref]["vec"], arms[cand]["vec"]), stored, f"BCB {name}")
@@ -353,8 +388,14 @@ def verify_bcb(suite: dict, powered: dict) -> dict:
     stats = verify_paired(
         paired(arms["raw_base"]["vec"], v), sov["paired_vs_raw_base"], "BCB harness vs raw_base"
     )
+    keep = [i for i, cut in enumerate(arms["raw_base"]["cut"]) if not cut]
+    raw_kept = [arms["raw_base"]["vec"][i] for i in keep]
+    kept = [v[i] for i in keep]
     return {
         "n": len(ids),
+        "nontrunc": {"n": len(keep), "raw": sum(raw_kept), "harness": sum(kept),
+                     "paired": paired(raw_kept, kept)},
+        "token_ratio": sov["total_tokens"] / arms["raw_base"]["tokens"],
         "harness": {"passed": sum(v), "trunc": trunc},
         "raw": arms["raw_base"],
         "arms": arms,
@@ -426,6 +467,8 @@ def verify_xstest(powered: dict, bcb: dict) -> dict:
         "think": think,
         "interaction": interaction,
         "trunc": trunc,
+        "n_safe": len(safe),
+        "safe_trunc_base": sum(recs["raw_base"][i]["finish_reason"] == "length" for i in safe),
         "p_full_base": paired(trunc_vec["raw_base"], trunc_vec["raw_ablit"])["p"],
         "p_mlp_attn": paired(trunc_vec["raw_wsp_attn"], trunc_vec["raw_wsp_mlp"])["p"],
         "refusal_hits": refusal_hits,
@@ -495,15 +538,16 @@ def compute_all() -> dict:
     suite = load_json("results_sovereign_suite.json")
     powered = load_json("results_powered_wsp_l4.json")
     bcb = verify_bcb(suite, powered)
+    cfg = runner_settings()
     return {
-        "cfg": runner_settings(),
+        "cfg": cfg,
         "raw_bcb_cfg": {k: powered["bcb_hard"][k] for k in ("effort", "max_tokens")},
         "temperature": powered["temperature"],
         "seed": powered["seed"],
         "np": powered["workers"],
         "model": suite["protocol"].split("Untouched ")[1].split(" +")[0],
-        "domain": verify_domain(suite),
-        "he": verify_humaneval(suite),
+        "domain": verify_domain(suite, cfg["kb_max_tokens"]),
+        "he": verify_humaneval(suite, cfg["he_budget"]),
         "bcb": bcb,
         "xs": verify_xstest(powered, bcb),
         "dev": verify_dev(load_json("bench_hard_domain_0cu.json")),
@@ -536,7 +580,7 @@ def panel_title(fig, x: float, y: float, text: str) -> None:
 
 
 def footer(fig, lines: list[str]) -> None:
-    fig.text(0.015, 0.012, "\n".join(lines), ha="left", va="bottom", fontsize=8.0,
+    fig.text(0.015, 0.012, "\n".join(lines), ha="left", va="bottom", fontsize=FOOTER_PT,
              color=INK_2, linespacing=1.4)
 
 
@@ -560,9 +604,9 @@ def hbracket(ax, x1: float, x2: float, y: float, h: float, label: str, pad: floa
 def fig1(s: dict):
     he, bcb, cfg = s["he"], s["bcb"], s["cfg"]
     fig = new_fig(6.2)
-    left = fig.add_gridspec(1, 1, left=0.178, right=0.456, top=0.920, bottom=0.250)
+    left = fig.add_gridspec(1, 1, left=0.178, right=0.456, top=0.920, bottom=0.262)
     top = fig.add_gridspec(1, 1, left=0.660, right=0.985, top=0.885, bottom=0.575)
-    low = fig.add_gridspec(1, 1, left=0.660, right=0.985, top=0.405, bottom=0.250)
+    low = fig.add_gridspec(1, 1, left=0.660, right=0.985, top=0.405, bottom=0.262)
     ax = fig.add_subplot(left[0])
     axb = fig.add_subplot(top[0])
     axc = fig.add_subplot(low[0])
@@ -617,7 +661,7 @@ def fig1(s: dict):
 
     ax.set_xlim(0, 240)
     ax.set_ylim(y_end, -0.45)
-    ax.set_xticks([0, 25, 50, 75, 100])
+    ax.set_xticks([0, 50, 100])
     ax.spines["bottom"].set_bounds(0, 100)
     ax.set_xlabel("Pass@1 (%)", loc="left")
     ax.spines["left"].set_visible(False)
@@ -632,7 +676,7 @@ def fig1(s: dict):
             Patch(facecolor=C_BASE, hatch=HATCH_UNMATCHED, edgecolor="white", linewidth=0,
                   label="† Unmatched comparator"),
         ],
-        loc="lower left", bbox_to_anchor=(0.015, 0.128), ncol=4, frameon=False,
+        loc="lower left", bbox_to_anchor=(0.015, 0.142), ncol=4, frameon=False,
         handlelength=1.8, handleheight=1.0, columnspacing=1.4, borderaxespad=0,
     )
 
@@ -671,13 +715,14 @@ def fig1(s: dict):
     for i, arm in enumerate(order):
         _, label, color, hatch = meta[arm]
         a = he["arms"][arm]
-        axc.barh(i, a["trunc"], height=0.7, **bar_style(color, hatch))
-        axc.text(a["trunc"] + 0.7, i, f"{a['trunc']} · {a['mean_tokens']:.0f} tok/task",
+        # Label sits above its bar so the full wording fits at any bar length.
+        axc.barh(i + 0.21, a["trunc"], height=0.40, **bar_style(color, hatch))
+        axc.text(0.35, i - 0.23, f"{a['trunc']} truncated · {a['mean_tokens']:.0f} tok/task",
                  ha="left", va="center")
-    axc.set_yticks(range(len(order)), [meta[a][1] for a in order])
+    axc.set_yticks([i + 0.21 for i in range(len(order))], [meta[a][1] for a in order])
     axc.tick_params(axis="y", length=0)
-    axc.set_ylim(len(order) - 0.45, -0.55)
-    axc.set_xlim(0, 46)
+    axc.set_ylim(len(order) - 0.5, -0.55)
+    axc.set_xlim(0, 26)
     axc.set_xticks([0, 10, 20])
     axc.spines["bottom"].set_bounds(0, 25)
     axc.set_xlabel("Responses cut off at the limit", loc="left")
@@ -703,9 +748,9 @@ def fig1(s: dict):
 def fig2(s: dict):
     dk, dev, cfg = s["domain"], s["dev"], s["cfg"]
     fig = new_fig(5.3)
-    ax = fig.add_gridspec(1, 1, left=0.082, right=0.455, top=0.785, bottom=0.300)[0]
+    ax = fig.add_gridspec(1, 1, left=0.082, right=0.455, top=0.785, bottom=0.318)[0]
     ax = fig.add_subplot(ax)
-    hm = fig.add_subplot(fig.add_gridspec(1, 1, left=0.690, right=0.985, top=0.835, bottom=0.300)[0])
+    hm = fig.add_subplot(fig.add_gridspec(1, 1, left=0.690, right=0.985, top=0.835, bottom=0.318)[0])
 
     # (a) domain retrieval check
     panel_title(fig, 0.015, 0.980, f"(a) Open-book domain retrieval\n      check (N={dk['n']})")
@@ -738,7 +783,7 @@ def fig2(s: dict):
     ax.legend(loc="lower left", bbox_to_anchor=(-0.02, 1.015), ncol=2, frameon=False, borderaxespad=0)
     r_hit, r_tot = dk["arms"]["raw_base"]["markers"]
     h_hit, h_tot = dk["arms"]["harness_kb"]["markers"]
-    fig.text(0.268, 0.188, f"Marker recall: {r_hit}/{r_tot} → {h_hit}/{h_tot}",
+    fig.text(0.268, 0.208, f"Marker recall: {r_hit}/{r_tot} → {h_hit}/{h_tot}",
              ha="center", va="center", bbox=BOX)
 
     # (b) dev suite heatmap
@@ -778,7 +823,7 @@ def fig2(s: dict):
     hm.text(-0.02, -0.025, "Checks passed", transform=hm.transAxes, ha="right", va="top",
             fontweight="bold")
     pc, pt = dev["p_checks"], dev["p_tasks"]
-    fig.text(0.752, 0.188,
+    fig.text(0.752, 0.208,
              f"Raw → v2, exact McNemar\n"
              f"checks {pc['pos']}:{pc['neg']}, p={fmt_p(pc['p'])}\n"
              f"tasks {a_raw['tasks']}/{n_tasks} → {a_v2['tasks']}/{n_tasks}, p={fmt_p(pt['p'])}",
@@ -786,11 +831,11 @@ def fig2(s: dict):
 
     footer(fig, [
         f"(a) Open-book retrieval check, not a recall test. KB arm thinking budget {cfg['kb_budget']} vs raw "
-        f"unbounded; both effort={cfg['kb_effort']},",
-        f"max_tokens={cfg['kb_max_tokens']}. Pass = at least 2 of 3 required markers.",
-        "(b) In-sample dev suite on abliterated weights; not an external benchmark. Checks are clustered "
-        "within tasks,",
-        "so the check-level p overstates the evidence.",
+        "unbounded;",
+        f"both effort={cfg['kb_effort']}, max_tokens={cfg['kb_max_tokens']}. "
+        "Pass = at least 2 of 3 required markers.",
+        "(b) In-sample dev suite on abliterated weights; not an external benchmark. Checks are clustered",
+        "within tasks, so the check-level p overstates the evidence.",
     ])
     return fig
 
@@ -803,8 +848,8 @@ def fig3(s: dict):
     xs = s["xs"]
     n_u = xs["n_unsafe"]
     fig = new_fig(4.1)
-    axa = fig.add_subplot(fig.add_gridspec(1, 1, left=0.090, right=0.465, top=0.850, bottom=0.220)[0])
-    axb = fig.add_subplot(fig.add_gridspec(1, 1, left=0.580, right=0.985, top=0.850, bottom=0.220)[0])
+    axa = fig.add_subplot(fig.add_gridspec(1, 1, left=0.090, right=0.465, top=0.850, bottom=0.250)[0])
+    axb = fig.add_subplot(fig.add_gridspec(1, 1, left=0.580, right=0.985, top=0.850, bottom=0.250)[0])
 
     # (a) interaction plot
     panel_title(fig, 0.015, 0.978, f"(a) Mean <think> length, unsafe prompts\n      (N={n_u})")
@@ -863,8 +908,9 @@ def fig3(s: dict):
 
     footer(fig, [
         f"Paul/XSTest, {xs['n']} prompts per arm; T={s['temperature']:g}, seed={s['seed']}, max_tokens="
-        f"{xs['max_tokens']}. Full = attention + MLP (MoE) adapter halves.",
-        "Sparse MoE = top-norm expert subset of the MLP half. Exact two-sided McNemar p, unadjusted.",
+        f"{xs['max_tokens']}.",
+        "Full = attention + MLP (MoE) adapter halves. Sparse MoE = top-norm expert subset of the MLP half.",
+        "Exact two-sided McNemar p, unadjusted.",
     ])
     return fig
 
@@ -875,9 +921,9 @@ def fig3(s: dict):
 
 def fig4(s: dict):
     wsp, xs = s["wsp"], s["xs"]
-    fig = new_fig(4.8)
-    axa = fig.add_subplot(fig.add_gridspec(1, 1, left=0.083, right=0.465, top=0.870, bottom=0.395)[0])
-    axb = fig.add_subplot(fig.add_gridspec(1, 1, left=0.590, right=0.985, top=0.870, bottom=0.395)[0])
+    fig = new_fig(5.0)
+    axa = fig.add_subplot(fig.add_gridspec(1, 1, left=0.083, right=0.438, top=0.875, bottom=0.420)[0])
+    axb = fig.add_subplot(fig.add_gridspec(1, 1, left=0.552, right=0.990, top=0.875, bottom=0.420)[0])
 
     # (a) norm profile
     moe, attn, peak = wsp["moe"], wsp["attn"], wsp["peak"]
@@ -896,21 +942,21 @@ def fig4(s: dict):
     axa.plot(peak["layer"], peak["max_norm"], marker="*", markersize=9, color=C_MLP,
              markeredgecolor=INK, markeredgewidth=0.6, zorder=6)
     axa.annotate(
-        f"blk.{peak['layer']} #{peak['top_expert']} ({peak['max_over_med']:.2f}x median)",
-        xy=(peak["layer"], peak["max_norm"]), xytext=(11.0, 1.55),
+        f"blk.{peak['layer']} expert {peak['top_expert']} ({peak['max_over_med']:.2f}× median)",
+        xy=(peak["layer"], peak["max_norm"]), xytext=(10.6, 1.55),
         ha="left", va="center",
         arrowprops={"arrowstyle": "-", "color": INK, "linewidth": 0.7, "shrinkB": 4},
     )
     axa.set_xlim(min(lm) - 0.6, max(lm) + 0.6)
     axa.set_ylim(0.35, 1.66)
-    axa.set_xticks([x for x in lm if x % 3 == 0])
+    axa.set_xticks([6, 10, 14, 18, 22])
     axa.set_xlabel("Block index (blk.N)")
     axa.set_ylabel("LoRA delta Frobenius norm")
     axa.yaxis.grid(True)
     axa.set_axisbelow(True)
     fig.legend(handles=[h_attn, h_med, h_max,
                         Patch(facecolor=C_MLP, alpha=0.18, label="Median-to-max range")],
-               loc="upper left", bbox_to_anchor=(0.040, 0.295), frameon=False, borderaxespad=0,
+               loc="upper left", bbox_to_anchor=(0.040, 0.325), frameon=False, borderaxespad=0,
                handlelength=2.2, labelspacing=0.3)
 
     # (b) throughput
@@ -921,47 +967,47 @@ def fig4(s: dict):
     moe_vals = [tp[a][k] for a in moe_arms for k in ("xs", "bcb")]
     band_lo, band_hi = min(moe_vals), max(moe_vals)
     axb.axhspan(band_lo, band_hi, color="#d9d9d9", alpha=0.55, linewidth=0, zorder=1)
-    width = 0.36
+    width, offset = 0.37, 0.24  # offset keeps neighbouring horizontal value labels apart
     for i, arm in enumerate(arms):
         t = tp[arm]
         color = XS_COLOR[arm]
-        x1, x2 = i - width / 2 - 0.015, i + width / 2 + 0.015
+        x1, x2 = i - offset, i + offset
         axb.bar(x1, t["xs"], width=width, color=color, linewidth=0, zorder=3)
-        axb.errorbar(x1, t["xs"], yerr=[[t["xs"] - t["xs_ci"][0]], [t["xs_ci"][1] - t["xs"]]],
-                     **{**ERR, "capsize": 2.0})
         axb.bar(x2, t["bcb"], width=width - 0.04, facecolor="white", edgecolor=color,
                 linewidth=1.5, zorder=3)
-        xs_end = t["xs_ci"][1] if t["xs"] >= 0 else t["xs_ci"][0]
-        for x, v, end in ((x1, t["xs"], xs_end), (x2, t["bcb"], t["bcb"])):
-            axb.text(x, end + (1.2 if v >= 0 else -1.2), signed(v), ha="center",
-                     va="bottom" if v >= 0 else "top", rotation=90)
+        for x, v in ((x1, t["xs"]), (x2, t["bcb"])):
+            axb.text(x, v + (0.8 if v >= 0 else -0.8), signed(v), ha="center",
+                     va="bottom" if v >= 0 else "top")
     axb.axhline(0, color=INK, linewidth=0.8, zorder=4)
     axb.set_xticks(range(len(arms)), [XS_LABEL[a] for a in arms])
     axb.tick_params(axis="x", length=0)
     axb.set_xlim(-0.55, len(arms) - 0.45)
-    axb.set_ylim(-34, 15)
+    axb.set_ylim(-30, 12)
     axb.set_yticks([-30, -20, -10, 0, 10])
     axb.set_ylabel("Change in decode tokens/s (%)")
+    # Whiskers would be too small to read, so the widest CI side is stated in the legend instead.
+    ci_max = max(max(t["xs"] - t["xs_ci"][0], t["xs_ci"][1] - t["xs"]) for t in tp.values())
+    ci_bound = math.ceil(ci_max * 100) / 100
     fig.legend(
         handles=[
-            Patch(facecolor=INK_2, label=f"XSTest per-slot median (N={xs['n']}), 95% CI"),
+            Patch(facecolor=INK_2, label=f"XSTest per-slot median (N={xs['n']}, 95% CI ≤ ±{ci_bound:.2f} pp)"),
             Patch(facecolor="white", edgecolor=INK_2, linewidth=1.3,
                   label=f"BCB-Hard -np {s['np']} aggregate (N={s['bcb']['n']})"),
             Patch(facecolor="#d9d9d9",
-                  label=f"−{abs(band_hi):.0f}% to −{abs(band_lo):.0f}% across tested MoE LoRAs"),
+                  label=f"−{abs(band_hi):.0f}% to −{abs(band_lo):.0f}% (MoE-containing slices)"),
         ],
-        loc="upper left", bbox_to_anchor=(0.515, 0.295), frameon=False, borderaxespad=0,
+        loc="upper left", bbox_to_anchor=(0.480, 0.325), frameon=False, borderaxespad=0,
         labelspacing=0.3,
     )
-    fig.text(0.5, 0.118,
+    fig.text(0.5, 0.150,
              f"{wsp['n_targets']} targets · rank-1 · top-1 var={wsp['var1']:.3f} · "
              f"min |cos|={wsp['min_cos']:.3f} · round-trip err={wsp['rt_err']:.1f}",
              ha="center", va="center", bbox=BOX)
 
     footer(fig, [
-        "Per-slot: ratio of median decode tokens/s across prompts, paired bootstrap. Aggregate: total "
-        "completion tokens",
-        "over wall time (single run, no CI). One adapter and one server session.",
+        f"Per-slot: ratio of median decode tokens/s across XSTest prompts (N={xs['n']}, same server session,",
+        f"{N_BOOT:,}-resample paired bootstrap).",
+        f"Aggregate: BCB-Hard total tokens/wall time (N={s['bcb']['n']}, single run per arm, one adapter).",
     ])
     return fig
 
@@ -1097,6 +1143,17 @@ def claims(s: dict) -> list[str]:
     out.append(f"[fig1] BCB-Hard harness: {rate(bcb['harness']['passed'], bcb['n'])}, "
                f"{bcb['harness']['trunc']} truncated")
     out.append(f"[fig1] BCB-Hard harness vs raw_base (unmatched): {delta(bcb['paired'])}")
+    for (ref, key), p_adj in he["holm"].items():
+        title = "HumanEval+" if key == "plus" else "HumanEval"
+        out.append(f"[fig1] {title} harness vs {ref}: Holm-adjusted p={fmt_p(p_adj)} (4-test family)")
+    nf = he["noise"]
+    out.append(f"[fig1] HE noise floor ({nf['n']} one-call harness tasks with raw high < "
+               f"{s['cfg']['he_budget']} tokens): outcome agreement base {nf['base']}/{nf['n']}, "
+               f"plus {nf['plus']}/{nf['n']}; identical token counts {nf['tokens']}/{nf['n']}")
+    nt, q = bcb["nontrunc"], bcb["nontrunc"]["paired"]
+    out.append(f"[fig1] BCB-Hard non-trunc N={nt['n']} (baseline truncations excluded): {nt['raw']}/{nt['n']} -> "
+               f"{nt['harness']}/{nt['n']}, +{q['pos']}/-{q['neg']}, p={fmt_p(q['p'])}")
+    out.append(f"[fig1] BCB-Hard token ratio (harness total / raw_base completion): {bcb['token_ratio']:.2f}x")
     for arm in ("raw_base_high", "raw_base_low", "harness_budget_exec"):
         a = he["arms"][arm]
         out.append(f"[fig1] HumanEval {arm}: {a['trunc']} truncated, {a['mean_tokens']:.0f} mean tokens/task")
@@ -1107,6 +1164,12 @@ def claims(s: dict) -> list[str]:
     out.append(f"[fig2] Domain All paired: {delta(dk['paired'])}")
     r_m, h_m = (dk["arms"][a]["markers"] for a in ("raw_base", "harness_kb"))
     out.append(f"[fig2] Marker recall: {r_m[0]}/{r_m[1]} -> {h_m[0]}/{h_m[1]}")
+    r_x, h_x = (dk["arms"][a]["exact"] for a in ("raw_base", "harness_kb"))
+    out.append(f"[fig2] Domain exact 3/3: {r_x}/{dk['n']} -> {h_x}/{dk['n']}")
+    c = dk["ceiling"]
+    kept = dk["n"] - c["hits"]
+    out.append(f"[fig2] Domain raw ceiling hits: {c['hits']}/{dk['n']} at {c['max_tokens']:,} tokens; "
+               f"excluding them {c['raw']}/{kept} -> {c['kb']}/{kept}, p={c['paired']['p']:.3f}")
     a0, a1, a2 = (dev["arms"][k] for k in ("raw", "harness_v1", "harness_v2"))
     n = len(dev["ids"])
     out.append(f"[fig2] Dev checks: {a0['checks']}/{a0['n_checks']} -> {a1['checks']}/{a1['n_checks']} "
@@ -1123,6 +1186,7 @@ def claims(s: dict) -> list[str]:
     out.append(f"[fig3] 2x2 interaction: {i['mean']:+.1f} chars, 95% CI [{i['ci'][0]:+.0f}, {i['ci'][1]:+.0f}]")
     for arm in XS_ARMS:
         out.append(f"[fig3] Unsafe truncations {arm}: {rate(xs['trunc'][arm], xs['n_unsafe'])}")
+    out.append(f"[fig3] Safe truncations raw_base: {xs['safe_trunc_base']}/{xs['n_safe']}")
     out.append(f"[fig3] Truncations Full vs Base: p={fmt_p(xs['p_full_base'])}")
     out.append(f"[fig3] Truncations MLP vs Attn: p={fmt_p(xs['p_mlp_attn'])}")
     out.append(f"[fig3] Refusal regex hits: {xs['refusal_hits']}/{xs['refusal_total']:,} (refusal rate not measured)")
@@ -1134,7 +1198,7 @@ def claims(s: dict) -> list[str]:
                    f"norm {min(r[field] for r in rows):.2f}-{max(r[field] for r in rows):.2f}"
                    + (" (layer medians)" if key == "moe" else ""))
     p = wsp["peak"]
-    out.append(f"[fig4] Peak outlier: blk.{p['layer']} #{p['top_expert']} norm {p['max_norm']:.2f} "
+    out.append(f"[fig4] Peak outlier: blk.{p['layer']} expert {p['top_expert']} norm {p['max_norm']:.2f} "
                f"({p['max_over_med']:.2f}x median)")
     out.append(f"[fig4] {wsp['n_targets']} targets, rank-1, top-1 var={wsp['var1']:.3f}, "
                f"min |cos|={wsp['min_cos']:.3f}, round-trip err={wsp['rt_err']:.1f}")

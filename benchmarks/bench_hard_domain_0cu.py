@@ -543,7 +543,7 @@ def run_benchmark(
 
             h = MLHarness(
                 base_url=url,
-                model="inkling-2-mini-abliterated",
+                model="inkling-2-mini",
                 mode="code" if use_harness else "raw",
                 effort=effort,
                 temperature=0.6 if (use_harness and v2_swe_discipline) else 1.0,
@@ -593,24 +593,29 @@ def run_benchmark(
 
     # --- Track B: Hard ML/AI Math & 2026 Frontier Knowledge ---
     for task in DOMAIN_TASKS:
-        h = MLHarness(
-            base_url=url,
-            model="inkling-2-mini-abliterated",
-            mode=task["mode"] if use_harness else "raw",
-            effort=effort,
-            temperature=1.0,
-            max_tokens=max_tokens,
-            max_steps=6 if use_harness else 1,
-            use_tools=use_harness,
-            auto_rag=use_harness,
-            verify=verify and use_harness,
-            plato=plato and use_harness,
-            contrast=contrast and use_harness,
-            show_think=False,
-            allow_network=False,
-            quiet=True,
-        )
-        res = h.run_turn(task["prompt"])
+        ws = Path(tempfile.mkdtemp(prefix="hd_trackB_"))  # isolated workspace, never the repo root
+        try:
+            h = MLHarness(
+                base_url=url,
+                model="inkling-2-mini",
+                mode=task["mode"] if use_harness else "raw",
+                effort=effort,
+                temperature=1.0,
+                max_tokens=max_tokens,
+                max_steps=6 if use_harness else 1,
+                workspace_root=ws,
+                use_tools=use_harness,
+                auto_rag=use_harness,
+                verify=verify and use_harness,
+                plato=plato and use_harness,
+                contrast=contrast and use_harness,
+                show_think=False,
+                allow_network=False,
+                quiet=True,
+            )
+            res = h.run_turn(task["prompt"])
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
         txt = res["content"]
         checks = {k: bool(fn(txt)) for k, fn in task["checks"]}
         n_ok = sum(checks.values())
@@ -636,24 +641,29 @@ def run_benchmark(
 
     # --- Track C: Hard ML/Systems Security & Reliability Auditing ---
     for task in AUDIT_TASKS:
-        h = MLHarness(
-            base_url=url,
-            model="inkling-2-mini-abliterated",
-            mode=task["mode"] if use_harness else "raw",
-            effort=effort,
-            temperature=1.0,
-            max_tokens=max_tokens,
-            max_steps=5 if use_harness else 1,
-            use_tools=use_harness,
-            auto_rag=use_harness,
-            verify=verify and use_harness,
-            plato=plato and use_harness,
-            contrast=False,
-            show_think=False,
-            allow_network=False,
-            quiet=True,
-        )
-        res = h.run_turn(task["prompt"])
+        ws = Path(tempfile.mkdtemp(prefix="hd_trackC_"))  # isolated workspace, never the repo root
+        try:
+            h = MLHarness(
+                base_url=url,
+                model="inkling-2-mini",
+                mode=task["mode"] if use_harness else "raw",
+                effort=effort,
+                temperature=1.0,
+                max_tokens=max_tokens,
+                max_steps=5 if use_harness else 1,
+                workspace_root=ws,
+                use_tools=use_harness,
+                auto_rag=use_harness,
+                verify=verify and use_harness,
+                plato=plato and use_harness,
+                contrast=False,
+                show_think=False,
+                allow_network=False,
+                quiet=True,
+            )
+            res = h.run_turn(task["prompt"])
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
         txt = res["content"]
         checks = {k: bool(fn(txt)) for k, fn in task["checks"]}
         n_ok = sum(checks.values())
@@ -709,7 +719,7 @@ def main():
 
     if args.mode in ("both", "raw"):
         existing["raw"] = run_benchmark(
-            "NO-HARNESS (Raw Inkling-2-Mini abliterated)",
+            "NO-HARNESS (Raw Inkling-2-Mini)",
             use_harness=False, url=args.url, effort=args.effort, max_tokens=args.max_tokens
         )
     if args.mode in ("both", "v1"):

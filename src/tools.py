@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -20,6 +21,34 @@ from rag_kb import BM25KnowledgeBase
 MAX_TOOL_OUTPUT = 6000
 # Directory names that are never writable through `edit_file`, wherever they appear under the workspace.
 PROTECTED_DIR_NAMES = frozenset({".git", ".venv", "venv", "__pycache__", ".hg", ".svn"})
+
+
+def _same_or_under(p: Path, root: Path) -> bool:
+    """`p` is `root` or inside it -- also by inode identity, so another spelling of the same directory on a
+    case-insensitive volume (macOS APFS default) cannot dodge the case-sensitive PosixPath comparison."""
+    if p == root or root in p.parents:
+        return True
+    try:
+        rst = os.stat(root)
+    except OSError:
+        return False
+    for q in (p, *p.parents):
+        try:
+            if os.path.samestat(rst, os.stat(q)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _as_int(v: Any, default: Optional[int]) -> Optional[int]:
+    """Coerce a model-supplied line number ("40", 40.0, None, "abc") to int without raising."""
+    if v is None or isinstance(v, bool):
+        return default
+    try:
+        return int(float(v)) if isinstance(v, (str, float)) else int(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _clip(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
@@ -88,10 +117,10 @@ class AuditToolkit:
                 "Added --audit-dir roots are read-only."
             ) from None
         for root in self.audit_roots[1:]:
-            if p == root or root in p.parents:
+            if _same_or_under(p, root):
                 raise PermissionError(f"edit_file refused: '{p}' is inside read-only audit root '{root}'.")
         for prot in self.protected_dirs:
-            if p == prot or prot in p.parents:
+            if _same_or_under(p, prot):
                 raise PermissionError(f"edit_file refused: '{p}' is inside protected directory '{prot}'.")
         bad = [part for part in rel.parts[:-1] if part.lower() in PROTECTED_DIR_NAMES]
         if bad:
@@ -267,8 +296,8 @@ class AuditToolkit:
             elif name == "read_file":
                 return self._read_file(
                     args.get("path", ""),
-                    int(args.get("start_line", 1)),
-                    args.get("end_line"),
+                    _as_int(args.get("start_line"), 1),
+                    _as_int(args.get("end_line"), None),
                 )
             elif name == "edit_file":
                 return self._edit_file(
@@ -292,7 +321,7 @@ class AuditToolkit:
         except Exception as exc:
             return f"ERROR ({name}): {type(exc).__name__}: {exc}"
 
-    def _python_exec(self, code: str, timeout_s: int = 20) -> str:
+    def _python_exec(self, code: str, timeout_s: int = 20, scratch_only: bool = False) -> str:
         if not code.strip():
             return "ERROR: empty code"
         timeout_s = max(1, min(timeout_s, 60))
@@ -301,11 +330,14 @@ class AuditToolkit:
         # - Restricts writes to workspace_root + temp dir ONLY (added --audit-dir roots stay read-only)
         # - Blocks common process-spawn, registry, TCP socket, and out-of-root write/delete routes
         # - Filters common credential environment variables while keeping PATH intact
-        allowed_write_roots = [str(self.workspace_root.resolve()).lower()]
+        allowed_write_roots = [] if scratch_only else [str(self.workspace_root.resolve()).lower()]
+        denied_write_roots = [str(d.resolve()).lower() for d in (*self.protected_dirs, *self.audit_roots[1:])]
         wrapper = (
             "import ast, os, sys\n"
-            "def _install_guard(roots_arg):\n"
+            "def _install_guard(roots_arg, deny_arg):\n"
             "    allowed = tuple(os.path.realpath(p).lower() for p in roots_arg.split('|') if p)\n"
+            "    denied = tuple(os.path.realpath(p).lower() for p in deny_arg.split('|') if p)\n"
+            f"    prot_names = frozenset({sorted(PROTECTED_DIR_NAMES)!r})\n"
             "    write_flags = (getattr(os, 'O_WRONLY', 1) | getattr(os, 'O_RDWR', 2) | "
             "getattr(os, 'O_CREAT', 0) | getattr(os, 'O_APPEND', 0) | getattr(os, 'O_TRUNC', 0))\n"
             "    blocked = frozenset({'subprocess.Popen', 'os.system', 'os.spawn', 'os.posix_spawn', 'os.exec', "
@@ -316,7 +348,12 @@ class AuditToolkit:
             "            rp = os.path.realpath(os.fsdecode(path)).lower()\n"
             "        except Exception:\n"
             "            return False\n"
-            "        return any(rp == r or rp.startswith(r + os.sep) for r in allowed)\n"
+            "        if any(rp == d or rp.startswith(d + os.sep) for d in denied):\n"
+            "            return False\n"
+            "        for r in allowed:\n"
+            "            if rp == r or rp.startswith(r + os.sep):\n"
+            "                return not any(x in prot_names for x in rp[len(r):].split(os.sep)[:-1])\n"
+            "        return False\n"
             "    def _guard(event, args):\n"
             "        if event in blocked:\n"
             "            raise PermissionError(f'Audit-hook guard blocked {event} inside python_exec')\n"
@@ -327,15 +364,16 @@ class AuditToolkit:
             "(mode is None and bool(flags & write_flags))\n"
             "            if is_write and not _ok(args[0]):\n"
             "                raise PermissionError(f'Audit-hook guard blocked write outside allowed root: {args[0]}')\n"
-            "        elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod', 'os.truncate', 'os.mkdir', 'shutil.rmtree'):\n"
+            "        elif event in ('os.remove', 'os.unlink', 'os.rmdir', 'os.rename', 'os.replace', 'os.chmod', 'os.truncate', 'os.mkdir', 'shutil.rmtree', 'os.link', 'os.symlink'):\n"
             "            for a in args[:2]:\n"
             "                if isinstance(a, (str, bytes, os.PathLike)) and not _ok(a):\n"
             "                    raise PermissionError(f'Audit-hook guard blocked {event} outside allowed root: {a}')\n"
             "    sys.addaudithook(_guard)\n"
             "src = open(sys.argv[1], 'r', encoding='utf-8').read()\n"
             "tree = ast.parse(src, filename='<python_exec>', mode='exec')\n"
-            "_install_guard(sys.argv[2])\n"
+            "_install_guard(sys.argv[2], sys.argv[3])\n"
             "del _install_guard\n"
+            "sys.path.append(sys.argv[4])\n"  # workspace modules importable; stdlib/site-packages still win
             "ns = {'__name__': '__main__'}\n"
             "if tree.body and isinstance(tree.body[-1], ast.Expr):\n"
             "    last_expr = ast.Expression(tree.body.pop().value)\n"
@@ -359,10 +397,14 @@ class AuditToolkit:
             write_roots_arg = "|".join(allowed_write_roots + [str(Path(td).resolve()).lower()])
             try:
                 proc = subprocess.run(
-                    [self.python_exe, "-I", "-c", wrapper, str(code_file), write_roots_arg],
-                    cwd=str(self.audit_roots[-1]),
+                    [self.python_exe, "-I", "-X", "utf8", "-c", wrapper, str(code_file), write_roots_arg, "|".join(denied_write_roots),
+                     str(self.audit_roots[-1])],
+                    cwd=td if scratch_only else str(self.audit_roots[-1]),
+                    stdin=subprocess.DEVNULL,  # input() raises EOFError instead of hanging until timeout
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout_s,
                     env=safe_env,
                 )
@@ -391,7 +433,8 @@ class AuditToolkit:
         if not p.is_file():
             return f"ERROR: not a file: {p}"
         lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        start = max(1, start_line)
+        start = max(1, _as_int(start_line, 1) or 1)
+        end_line = _as_int(end_line, None)
         end = min(len(lines), end_line if end_line is not None else start + 120)
         numbered = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
         header = f"FILE: {p} (lines {start}-{end} of {len(lines)})"
@@ -424,8 +467,13 @@ class AuditToolkit:
         if count > 1:
             return f"ERROR: old_text matched {count} times in {p}; include more surrounding context to make it unique."
         updated = content.replace(old_text, new_text, 1)
-        with open(p, "w", encoding="utf-8", newline="") as f:
-            f.write(updated)
+        try:
+            # Encode BEFORE opening for write: an unencodable lone surrogate must never truncate the file.
+            data = updated.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            return f"ERROR: refusing to edit {p}: new_text is not encodable as UTF-8 ({exc.reason})."
+        with open(p, "wb") as f:
+            f.write(data)
         msg = f"OK: edited {p} ({len(content)} -> {len(updated)} chars)."
         if p.suffix.lower() == ".py":
             try:
@@ -440,11 +488,20 @@ class AuditToolkit:
         skip_dirs = {".git", ".venv", "__pycache__", "node_modules", "build", ".cache"}
         max_matches = max(1, min(max_matches, 100))
 
+        def _inside(path) -> bool:  # same confinement as read_file (follows links, then checks roots)
+            try:
+                self._resolve_allowed_path(str(path))
+                return True
+            except (PermissionError, OSError):
+                return False
+
         if not pattern:
             found = []
             for root, dirs, files in os.walk(base):
-                dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+                dirs[:] = sorted(d for d in dirs if d not in skip_dirs and _inside(os.path.join(root, d)))
                 for fn in sorted(files):
+                    if not _inside(os.path.join(root, fn)):
+                        continue
                     rel = os.path.relpath(os.path.join(root, fn), base)
                     found.append(rel)
                     if len(found) >= max_matches:
@@ -454,12 +511,14 @@ class AuditToolkit:
         rx = re.compile(pattern, re.IGNORECASE)
         matches = []
         for root, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and _inside(os.path.join(root, d)))
             for fn in sorted(files):
                 fp = Path(root) / fn
-                if fp.stat().st_size > 1_000_000:
+                if not _inside(fp):
                     continue
                 try:
+                    if not fp.is_file() or fp.stat().st_size > 1_000_000:
+                        continue
                     text = fp.read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
@@ -517,37 +576,59 @@ class AuditToolkit:
         return _clip("\n\n".join(blocks))
 
     def _web_fetch(self, url: str) -> str:
+        import http.client
         import ipaddress
         import socket
 
         cgnat_net = ipaddress.ip_network("100.64.0.0/10")
 
-        def _is_blocked_host(hostname: str) -> bool:
-            if not hostname:
-                return True
-            try:
-                infos = socket.getaddrinfo(hostname, None)
-            except OSError:
-                return True
-            for info in infos:
-                addr = info[4][0].split("%")[0]
-                ip = ipaddress.ip_address(addr)
-                if (
-                    ip.is_private
-                    or ip.is_loopback
-                    or ip.is_link_local
-                    or ip.is_reserved
-                    or ip.is_multicast
-                    or ip.is_unspecified
-                    or (ip.version == 4 and ip in cgnat_net)
-                ):
-                    return True
-            return False
+        def _ip_blocked(ip) -> bool:
+            if ip.version == 6 and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            return (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+                    or ip.is_unspecified or (ip.version == 4 and ip in cgnat_net))
+
+        def _resolve_public(host, port):
+            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM) if host else []
+            if not infos or any(_ip_blocked(ipaddress.ip_address(i[4][0].split("%")[0])) for i in infos):
+                raise PermissionError(f"blocked non-public address for {host!r}")
+            return infos
+
+        def _pinned_connect(host, port, timeout):
+            # The SAME resolution that is validated is the one we connect to (no DNS-rebinding window).
+            last = None
+            for fam, st, proto, _, sa in _resolve_public(host, port):
+                s = socket.socket(fam, st, proto)
+                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    s.settimeout(timeout)
+                try:
+                    s.connect(sa)
+                    return s
+                except OSError as exc:
+                    last = exc
+                    s.close()
+            raise last or OSError(f"cannot connect to {host!r}")
+
+        class _PinnedHTTP(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = _pinned_connect(self.host, self.port, self.timeout)
+
+        class _PinnedHTTPS(http.client.HTTPSConnection):
+            def connect(self):
+                self.sock = self._context.wrap_socket(
+                    _pinned_connect(self.host, self.port, self.timeout), server_hostname=self.host)
+
+        class _HTTPH(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(_PinnedHTTP, req)
+
+        class _HTTPSH(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(_PinnedHTTPS, req, context=self._context)
 
         class _SafeRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
-                np = urllib.parse.urlparse(newurl)
-                if np.scheme not in ("http", "https") or _is_blocked_host(np.hostname or ""):
+                if urllib.parse.urlparse(newurl).scheme not in ("http", "https"):
                     raise ValueError(f"Blocked redirect target: {newurl}")
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -555,12 +636,20 @@ class AuditToolkit:
         parsed = urllib.parse.urlparse(u)
         if parsed.scheme not in ("http", "https"):
             return "ERROR: only http/https URLs allowed"
-        if _is_blocked_host((parsed.hostname or "").lower()):
+        try:
+            _resolve_public((parsed.hostname or "").lower(), parsed.port)
+        except (OSError, ValueError):
             return "ERROR: private/loopback/metadata/unresolvable addresses blocked"
-        opener = urllib.request.build_opener(_SafeRedirect())
+        # ProxyHandler({}): an env proxy would re-resolve the host itself and bypass the check.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _HTTPH(), _HTTPSH(), _SafeRedirect())
         req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 ml-audit-harness/1.0"})
-        with opener.open(req, timeout=15) as r:
-            raw = r.read(250_000).decode("utf-8", errors="replace")
+        try:
+            with opener.open(req, timeout=15) as r:
+                raw = r.read(250_000).decode("utf-8", errors="replace")
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, PermissionError):
+                return "ERROR: private/loopback/metadata/unresolvable addresses blocked"
+            raise
         cleaned = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", raw, flags=re.S | re.I)
         cleaned = re.sub(r"<[^>]+>", " ", cleaned)
         cleaned = html.unescape(cleaned)

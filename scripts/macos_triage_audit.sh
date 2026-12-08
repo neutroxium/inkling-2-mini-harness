@@ -6,8 +6,8 @@
 # Shell:       Compatible with macOS /bin/bash (3.2+) and zsh
 # Safety:      STRICTLY READ-ONLY & NON-DESTRUCTIVE. Makes zero system changes.
 #
-# Output:      ./macos_triage_<YYYYMMDD_HHMMSS>/  (chmod 700, owner-only)
-# Offline Use: python src/ml_harness.py --mode macos --audit-dir ./macos_triage_<timestamp>
+# Output:      ./macos_triage_<YYYYMMDD_HHMMSS>/  (owner-only; must not already exist)
+# Offline Use: python src/ml_harness.py --mode macos --no-network --audit-dir ./macos_triage_<timestamp>
 #
 # Privilege Notes:
 #   - Can run as a standard user; missing privileges NEVER abort collection.
@@ -21,6 +21,7 @@
 # ==============================================================================
 
 set -u
+umask 077   # every file and directory created below is owner-only
 
 SCRIPT_VERSION="1.0.0"
 TIMESTAMP="$(date +"%Y%m%d_%H%M%S")"
@@ -33,10 +34,11 @@ Usage: macos_triage_audit.sh [OPTIONS]
 
 Strictly read-only defensive triage collector for macOS 14+ (Apple Silicon & Intel).
 Collects diagnostic artifacts into a local timestamped directory for offline auditing:
-  python src/ml_harness.py --mode macos --audit-dir ./macos_triage_<timestamp>
+  python src/ml_harness.py --mode macos --no-network --audit-dir ./macos_triage_<timestamp>
 
 Options:
-  -o, --out DIR          Output directory (default: ./macos_triage_<YYYYMMDD_HHMMSS>)
+  -o, --out DIR          New output directory; refused if it already exists
+                         (default: ./macos_triage_<YYYYMMDD_HHMMSS>)
   -w, --log-window SPEC  Unified Log lookback window (default: 24h; e.g. 12h, 48h, 7d)
   -h, --help             Show this help message and exit
 EOF
@@ -82,12 +84,33 @@ if [ "$(id -u 2>/dev/null || printf '1')" -eq 0 ]; then
   IS_ROOT=1
 fi
 
+# Look up a user's home directory. The name is only ever passed as data (no eval),
+# and paths containing spaces are kept whole.
+lookup_home() {
+  _home=""
+  if command -v dscl >/dev/null 2>&1; then
+    # dscl puts a value containing spaces on the line after the key.
+    _home="$(dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null |
+      sed -n -e 's/^NFSHomeDirectory:[[:space:]]*//' -e 's/^[[:space:]]*//' -e '/./{p;q;}')"
+  fi
+  if [ -z "${_home}" ] && command -v getent >/dev/null 2>&1; then
+    _home="$(getent passwd "$1" 2>/dev/null | cut -d: -f6)"
+  fi
+  if [ -z "${_home}" ] && command -v python3 >/dev/null 2>&1; then
+    # -I keeps the current directory off sys.path (this may be running as root).
+    _home="$(python3 -I -c 'import pwd, sys; print(pwd.getpwnam(sys.argv[1]).pw_dir)' "$1" 2>/dev/null)"
+  fi
+  printf '%s' "${_home}"
+}
+
 # Preserve real invoking user's home if run via sudo
 if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
   TARGET_USER="${SUDO_USER}"
-  TARGET_HOME="$(dscl . -read "/Users/${SUDO_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+  TARGET_HOME="$(lookup_home "${SUDO_USER}")"
   if [ -z "${TARGET_HOME}" ]; then
-    TARGET_HOME="$(eval printf '%s' "~${SUDO_USER}" 2>/dev/null || printf '%s' "${HOME}")"
+    TARGET_HOME="${HOME:-}"
+    printf '[WARN] Could not resolve the home directory of %s; using HOME=%s\n' \
+      "${SUDO_USER}" "${TARGET_HOME}" >&2
   fi
 else
   TARGET_USER="$(id -un 2>/dev/null || printf 'unknown')"
@@ -126,14 +149,41 @@ printf '========================================================================
 # ------------------------------------------------------------------------------
 # Create output directory layout (owner-only permissions)
 # ------------------------------------------------------------------------------
-mkdir -p \
+# This often runs under sudo, so never write into something that already exists:
+# a planted symlink (or a directory holding symlinks) could redirect the writes.
+if [ -z "${OUT_DIR}" ]; then
+  printf 'Error: output directory must not be empty.\n' >&2
+  exit 2
+fi
+# A trailing slash would make the -L test follow the link.
+while [ "${OUT_DIR}" != "/" ] && [ "${OUT_DIR%/}" != "${OUT_DIR}" ]; do
+  OUT_DIR="${OUT_DIR%/}"
+done
+# Keep a leading "-" from being read as an option.
+case "${OUT_DIR}" in
+  -*) OUT_DIR="./${OUT_DIR}" ;;
+esac
+if [ -L "${OUT_DIR}" ]; then
+  printf 'Error: refusing to write into a symlink: %s\n' "${OUT_DIR}" >&2
+  exit 1
+fi
+if [ -e "${OUT_DIR}" ]; then
+  printf 'Error: output path already exists, choose a new one: %s\n' "${OUT_DIR}" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "${OUT_DIR}")" || exit 1
+# No -p here: mkdir fails if the path appeared after the checks above.
+if ! mkdir "${OUT_DIR}"; then
+  printf 'Error: could not create output directory: %s\n' "${OUT_DIR}" >&2
+  exit 1
+fi
+mkdir \
   "${OUT_DIR}/01_integrity" \
   "${OUT_DIR}/02_sharing_and_tcc" \
   "${OUT_DIR}/03_persistence_and_extensions" \
   "${OUT_DIR}/04_network_and_egress" \
   "${OUT_DIR}/05_hardware_and_displays" \
-  "${OUT_DIR}/06_zeroclick_and_crashes"
-chmod 700 "${OUT_DIR}" 2>/dev/null || true
+  "${OUT_DIR}/06_zeroclick_and_crashes" || exit 1
 
 MANIFEST_TXT="${OUT_DIR}/MANIFEST.txt"
 MANIFEST_TSV="${OUT_DIR}/.manifest_rows.tsv"
@@ -529,7 +579,7 @@ collect_cmd "06_zeroclick_and_crashes" "06_zeroclick_and_crashes/ps_snapshot.txt
   done < "${MANIFEST_TSV}"
   printf '%s\n' '------------------------------------------------------------------------------'
   printf 'Offline Audit Command:\n'
-  printf '  python src/ml_harness.py --mode macos --audit-dir %s\n' "${OUT_DIR}"
+  printf '  python src/ml_harness.py --mode macos --no-network --audit-dir %q\n' "${OUT_DIR}"
   printf '==============================================================================\n'
 } > "${MANIFEST_TXT}"
 
@@ -541,5 +591,5 @@ printf '  OK: %d | Needs sudo/FDA: %d | Skipped: %d | Partial/Warn: %d\n' \
   "${COUNT_OK}" "${COUNT_PRIV}" "${COUNT_SKIP}" "${COUNT_WARN}"
 printf '  Manifest: %s\n' "${MANIFEST_TXT}"
 printf '\nInspect offline with:\n'
-printf '  python src/ml_harness.py --mode macos --audit-dir %s\n' "${OUT_DIR}"
+printf '  python src/ml_harness.py --mode macos --no-network --audit-dir %q\n' "${OUT_DIR}"
 printf '==============================================================================\n'

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import struct
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -71,12 +72,48 @@ class GGUFArray(list):
         self.elem_type = int(elem_type)
 
 
+MAX_GGUF_STR = 1 << 20        # 1 MiB per key / tensor name / string value
+MAX_GGUF_ARRAY = 1 << 24      # 16M elements per KV array
+MAX_GGUF_COUNT = 1 << 20      # tensors / KV pairs per file
+MAX_GGUF_DIMS = 8
+
+
 def _rd(f, fmt: str):
-    return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+    n = struct.calcsize(fmt)
+    raw = f.read(n)
+    if len(raw) != n:
+        raise ValueError("Truncated GGUF file (unexpected end of header)")
+    return struct.unpack(fmt, raw)[0]
 
 
 def _rstr(f) -> str:
-    return f.read(_rd(f, "<Q")).decode("utf-8", "replace")
+    n = _rd(f, "<Q")
+    if n > MAX_GGUF_STR:
+        raise ValueError(f"GGUF string length {n} exceeds limit {MAX_GGUF_STR}")
+    raw = f.read(n)
+    if len(raw) != n:
+        raise ValueError("Truncated GGUF file (string runs past end of file)")
+    return raw.decode("utf-8", "replace")
+
+
+def _check_alignment(align: Any) -> int:
+    if isinstance(align, bool) or not isinstance(align, int) or align < 1 or (align & (align - 1)):
+        raise ValueError(f"general.alignment must be a power-of-two integer >= 1, got {align!r}")
+    return int(align)
+
+
+def _require_finite(tensors: Dict[str, np.ndarray], what: str) -> None:
+    bad = sorted(k for k, v in tensors.items() if not np.all(np.isfinite(v)))
+    if bad:
+        raise ValueError(f"{what}: non-finite (NaN/Inf) values in {len(bad)} tensor(s), e.g. {bad[:3]}")
+
+
+_ATTN_RE = re.compile(r"(?:^|\.)attn_(?:q|k|v|qkv|o|output|out|q_a|q_b|kv_a_mqa|kv_b)(?:\.|$)")
+
+
+def is_attention_target(target: str) -> bool:
+    """attn_q / attn_k / attn_v / attn_qkv / attn_output (incl. `.weight` suffixes) are attention, not MLP."""
+    return bool(_ATTN_RE.search(target))
 
 
 def _rval(f, t: int):
@@ -92,6 +129,10 @@ def _rval(f, t: int):
     if t == 9:
         et = _rd(f, "<I")
         n = _rd(f, "<Q")
+        if n > MAX_GGUF_ARRAY:
+            raise ValueError(f"GGUF array length {n} exceeds limit {MAX_GGUF_ARRAY}")
+        if et == 9:
+            raise ValueError("Nested GGUF arrays are not supported")
         return GGUFArray([_rval(f, et) for _ in range(n)], et)
     raise ValueError(f"Unsupported GGUF KV type {t}")
 
@@ -179,9 +220,13 @@ def load_gguf_lora(path: Path) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
     with open(path, "rb") as f:
         if f.read(4) != GGUF_MAGIC:
             raise ValueError(f"Not a GGUF file: {path}")
-        _ = _rd(f, "<I")  # version
+        version = _rd(f, "<I")
+        if version != GGUF_VERSION:
+            raise ValueError(f"Unsupported GGUF version {version} (only v{GGUF_VERSION} is supported): {path}")
         nt = _rd(f, "<Q")
         nkv = _rd(f, "<Q")
+        if nt > MAX_GGUF_COUNT or nkv > MAX_GGUF_COUNT:
+            raise ValueError(f"Implausible GGUF header counts (tensors={nt}, kvs={nkv}): {path}")
         for _ in range(nkv):
             k = _rstr(f)
             t = _rd(f, "<I")
@@ -190,29 +235,37 @@ def load_gguf_lora(path: Path) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
         for _ in range(nt):
             name = _rstr(f)
             nd = _rd(f, "<I")
+            if nd > MAX_GGUF_DIMS:
+                raise ValueError(f"Tensor {name!r} has {nd} dims (max {MAX_GGUF_DIMS})")
             dims = [_rd(f, "<Q") for _ in range(nd)]
             typ = _rd(f, "<I")
             off = _rd(f, "<Q")
             infos.append((name, dims, typ, off))
-        align = int(kvs.get("general.alignment", 32))
+        align = _check_alignment(kvs.get("general.alignment", 32))
         pos = f.tell()
         data_start = ((pos + align - 1) // align) * align
         for name, dims, typ, off in infos:
             f.seek(data_start + off)
-            numel = int(np.prod(dims))
+            numel = 1
+            for d in dims:
+                numel *= int(d)  # Python ints: no silent int64 overflow from np.prod
             if typ == GGML_TYPE_F32:
-                arr = np.frombuffer(f.read(numel * 4), dtype=np.float32).copy()
+                itemsize, dt = 4, np.float32
             elif typ == GGML_TYPE_F16:
-                arr = np.frombuffer(f.read(numel * 2), dtype=np.float16).astype(np.float32)
+                itemsize, dt = 2, np.float16
             else:
                 raise ValueError(f"Unsupported tensor dtype {typ} for {name}")
+            raw = f.read(numel * itemsize)
+            if len(raw) != numel * itemsize:
+                raise ValueError(f"Truncated tensor data for {name!r}")
+            arr = np.frombuffer(raw, dtype=dt).astype(np.float32)
             tensors[name] = arr.reshape(list(reversed(dims)))
     return kvs, tensors
 
 
 def write_gguf_lora(path: Path, kvs: Dict[str, Any], tensors: Dict[str, np.ndarray], align: int = 32) -> Path:
     """Write a valid GGUF v3 F32 LoRA adapter loadable directly by llama-server."""
-    align = int(kvs.get("general.alignment", align))
+    align = _check_alignment(kvs.get("general.alignment", align))
     names = sorted(tensors.keys())
     kv_items = list(kvs.items())
 
@@ -268,6 +321,7 @@ def parse_block_id(tensor_name: str) -> int:
 
 def profile_adapter(path: Path) -> Dict[str, Any]:
     kvs, tensors = load_gguf_lora(path)
+    _require_finite(tensors, f"profile {path}")
     targets = sorted({k.rsplit(".lora_", 1)[0] for k in tensors})
     expert_outliers: List[Dict[str, Any]] = []
     layer_summary: List[Dict[str, Any]] = []
@@ -312,7 +366,10 @@ def profile_adapter(path: Path) -> Dict[str, Any]:
             if float(np.linalg.norm(B)) > 0:
                 u, _, _ = np.linalg.svd(B.astype(np.float64), full_matrices=False)
                 out_dirs.append(u[:, 0])
-            layer_summary.append({"layer": blk, "kind": "attn_output", "norm": round(eff, 4)})
+            parts = t.split(".")
+            kind = parts[2] if blk >= 0 and len(parts) > 2 else t
+            layer_summary.append({"layer": blk, "kind": kind, "is_attention": is_attention_target(t),
+                                  "norm": round(eff, 4)})
 
     # Cross-layer output-space subspace over directions sharing the dominant d_out (no hard-coded 2304).
     ev = np.zeros(0)
@@ -349,32 +406,33 @@ def compile_surgical_slice(
     targets = sorted({k.rsplit(".lora_", 1)[0] for k in tensors})
     out_tensors: Dict[str, np.ndarray] = {}
 
-    kept_layers = []
-    for t in targets:
+    if keep_kind not in ("mlp_only", "attn_only", "all"):
+        raise ValueError(f"keep_kind must be mlp_only | attn_only | all, got {keep_kind!r}")
+
+    def _keep(t: str) -> bool:
         blk = parse_block_id(t)
+        if blk < 0:  # non-`blk.` targets (token_embd, output, ...): neither attention nor MLP
+            return keep_kind == "all"
         if blk < min_layer or blk > max_layer:
-            continue
-        is_attn = "attn_output" in t
+            return False
+        is_attn = is_attention_target(t)
         if keep_kind == "mlp_only" and is_attn:
-            continue
+            return False
         if keep_kind == "attn_only" and not is_attn:
-            continue
-        kept_layers.append(blk)
+            return False
+        return True
+
+    kept_layers = [parse_block_id(t) for t in targets if _keep(t) and parse_block_id(t) >= 0]
 
     mid = float(np.mean(kept_layers)) if kept_layers else 14.0
     total_exp_slots = 0
     kept_exp_slots = 0
     for t in targets:
+        if not _keep(t):
+            continue
         blk = parse_block_id(t)
-        if blk < min_layer or blk > max_layer:
-            continue
-        is_attn = "attn_output" in t
-        if keep_kind == "mlp_only" and is_attn:
-            continue
-        if keep_kind == "attn_only" and not is_attn:
-            continue
         w = 1.0
-        if taper_sigma > 0:
+        if taper_sigma > 0 and blk >= 0:
             w = float(np.exp(-0.5 * ((blk - mid) / taper_sigma) ** 2))
         a = (tensors[t + ".lora_a"] * w).astype(np.float32, copy=True)
         b = tensors[t + ".lora_b"].astype(np.float32, copy=True)
@@ -438,6 +496,10 @@ def compose_orthogonal_loras(
     """
     kvs1, t1 = load_gguf_lora(base_lora)
     kvs2, t2 = load_gguf_lora(add_lora)
+    _require_finite(t1, f"compose base {base_lora}")
+    _require_finite(t2, f"compose add {add_lora}")
+    if not np.isfinite(add_scale):
+        raise ValueError(f"add_scale must be finite, got {add_scale!r}")
     alpha1 = float(kvs1.get("adapter.lora.alpha", 0.0) or 0.0)
     alpha2 = float(kvs2.get("adapter.lora.alpha", 0.0) or 0.0)
     targets = sorted({k.rsplit(".lora_", 1)[0] for k in set(t1) | set(t2)})
@@ -512,6 +574,7 @@ def verify_adapter(lora_path: Path) -> Dict[str, Any]:
     import tempfile
 
     kvs, tensors = load_gguf_lora(lora_path)
+    _require_finite(tensors, f"verify {lora_path}")
     with tempfile.TemporaryDirectory(prefix="wsp_verify_") as td:
         rt_path = Path(td) / "roundtrip.gguf"
         write_gguf_lora(rt_path, kvs, tensors)
@@ -537,10 +600,14 @@ def verify_adapter(lora_path: Path) -> Dict[str, Any]:
                 n = float(np.linalg.norm(v))
                 if n > 0:
                     vecs.append(v / n)
+    # Cosines only exist between equal-length vectors: compare within each d_out group.
+    groups: Dict[int, List[np.ndarray]] = {}
+    for v in vecs:
+        groups.setdefault(int(v.shape[0]), []).append(v)
     min_abs_cos = 1.0
-    if len(vecs) >= 2:
-        ref = vecs[0]
-        min_abs_cos = min(abs(float(np.dot(ref, v))) for v in vecs[1:])
+    for g in groups.values():
+        if len(g) >= 2:
+            min_abs_cos = min(min_abs_cos, min(abs(float(np.dot(g[0], v))) for v in g[1:]))
 
     return {
         "path": str(lora_path),
@@ -548,6 +615,7 @@ def verify_adapter(lora_path: Path) -> Dict[str, Any]:
         "n_targets": len(tensors) // 2,
         "roundtrip_max_abs_err": max_abs_err,
         "min_cross_layer_abs_cos": round(min_abs_cos, 6),
+        "d_out_groups": {str(k): len(v) for k, v in sorted(groups.items())},
     }
 
 

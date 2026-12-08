@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ML/AI & Systems Auditing Agentic Harness for Inkling-2-Mini (Abliterated).
+Inkling-2-Mini — ML/AI & Systems Auditing Harness (agentic tool loop for a local llama.cpp server).
 
 Built on 2025-2026 harness engineering principles:
 - Minimal, high-leverage native tool surface (python_exec, kb_search, read_file,
@@ -51,6 +51,7 @@ from exec_verify import (  # noqa: E402
     parse_doctest_output,
     public_examples,
     run_pytest,
+    smoke_passed,
     split_python_exec_output,
 )
 from platonic_engine import (  # noqa: E402
@@ -224,7 +225,7 @@ def normalize_budget(budget: Optional[int]) -> Optional[int]:
 def clamp_reasoning_budget(budget: Optional[int], max_tokens: int) -> Tuple[Optional[int], Optional[str]]:
     """A budget >= max_tokens can never fire before `length` truncation; clamp it and explain why."""
     b = normalize_budget(budget)
-    if b is None or b < int(max_tokens):
+    if b is None or int(max_tokens) <= 0 or b < int(max_tokens):
         return b, None
     mt = int(max_tokens)
     new_b = max(0, mt - max(64, min(512, mt // 4)))
@@ -282,6 +283,19 @@ def build_completion_payload(
     if seed is not None:
         payload["seed"] = int(seed)
     return payload
+
+
+def _canonical_tool_call(tc: Dict[str, Any]) -> Dict[str, Any]:
+    """llama.cpp re-parses every historical tool-call `arguments` string as JSON (HTTP 500 on failure):
+    never store a truncated/malformed string."""
+    raw = tc["function"].get("arguments")
+    try:
+        obj = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or {})
+        if not isinstance(obj, dict):
+            raise ValueError("arguments must be a JSON object")
+    except (ValueError, TypeError):
+        obj = {"_unparsed_arguments": str(raw)[:2000]}
+    return {**tc, "function": {**tc["function"], "arguments": json.dumps(obj, ensure_ascii=False)}}
 
 
 def stream_completion(
@@ -349,6 +363,14 @@ def stream_completion(
                 chunk = json.loads(data_str)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(chunk, dict):
+                continue
+            if chunk.get("error"):
+                # llama.cpp reports mid-stream failures (context overflow, template errors) as a data chunk:
+                # surface them instead of returning an empty, silently "successful" completion.
+                err = chunk["error"]
+                msg = err.get("message") if isinstance(err, dict) else err
+                raise RuntimeError(f"llama-server stream error: {str(msg)[:500]}")
 
             if chunk.get("timings"):
                 timings = chunk["timings"]
@@ -610,7 +632,12 @@ class MLHarness:
         for d in audit_dirs or []:
             self.toolkit.add_audit_root(d)
         if self.verify_tests:
-            self._resolve_verify_tests()  # fail fast on paths outside the workspace
+            vt = self._resolve_verify_tests()  # fail fast on paths outside the workspace
+            root = self.toolkit.workspace_root
+            d = vt if vt.is_dir() else vt.parent
+            self.toolkit.protected_dirs.extend(
+                [vt, *(q / "conftest.py" for q in (d, *d.parents) if q == root or root in q.parents),
+                 *(root / n for n in ("pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"))])
 
         if preset:
             for msg in self.apply_preset(preset):
@@ -740,7 +767,7 @@ class MLHarness:
         """The ONLY place that talks to the server: applies budget/seed defaults + records telemetry."""
         mt = int(max_tokens if max_tokens is not None else self.max_tokens)
         b = normalize_budget(self.reasoning_budget if budget is _UNSET else budget)
-        if b is not None and b >= mt:
+        if b is not None and 0 < mt <= b:
             b, _ = clamp_reasoning_budget(b, mt)
         sd = self.seed if seed is _UNSET else seed
         res = stream_completion(
@@ -813,7 +840,8 @@ class MLHarness:
             cur_kind = "main"
             tcs = res["tool_calls"]
             if tcs and use_tools:
-                messages.append({"role": "assistant", "content": res["content"] or "", "tool_calls": tcs})
+                messages.append({"role": "assistant", "content": res["content"] or "",
+                                 "tool_calls": [_canonical_tool_call(t) for t in tcs]})
                 for tc in tcs:
                     fn_name = tc["function"]["name"]
                     fn_args = tc["function"]["arguments"]
@@ -869,8 +897,7 @@ class MLHarness:
                         + (f"Tail of your plan:\n{hint}" if hint else "")
                     ),
                 })
-                cur_effort = "none"
-                cur_budget = 0  # llama.cpp: end <think> immediately so the recovery turn cannot re-truncate
+                cur_budget = 0  # llama.cpp: end <think> immediately; effort header unchanged -> KV prefix kept
                 cur_kind = "recovery"
                 continue
 
@@ -901,7 +928,7 @@ class MLHarness:
         # calling tools, force ONE tool-free completion so history never ends on a `tool` message.
         if messages and messages[-1].get("role") == "tool":
             messages.append({"role": "user", "content": STEP_LIMIT_PROMPT})
-            res = self._complete(_msgs(), tools=None, effort=effort, quiet=q_mode, kind="step_limit")
+            res = self._complete(_msgs(), tools=tools, effort=effort, quiet=q_mode, kind="step_limit")
             total_elapsed += res["elapsed"]
             content = (res.get("content") or "").strip() or STEP_LIMIT_FALLBACK
             messages.append({"role": "assistant", "content": content})
@@ -927,16 +954,19 @@ class MLHarness:
         if not ok_syn:
             return False, 0, syn_err
         if kind == "doctest" and entry_point:
-            obs = self.toolkit._python_exec(build_doctest_script(spec, code, entry_point, trim_quotes=True), timeout_s=20)
+            obs = self.toolkit._python_exec(build_doctest_script(spec, code, entry_point, trim_quotes=True), timeout_s=20,
+                                            scratch_only=True)
             if obs.startswith("ERROR"):
                 return False, 0, obs[:1000]
             rc, out, err = split_python_exec_output(obs)
             return parse_doctest_output(out, rc, err)
-        obs = self.toolkit._python_exec(build_import_smoke_script(code, entry_point, as_main=False), timeout_s=20)
+        obs = self.toolkit._python_exec(build_import_smoke_script(code, entry_point, as_main=False), timeout_s=20,
+                                        scratch_only=True)
         if obs.startswith("ERROR"):
             return False, 0, obs[:1000]
         rc, out, err = split_python_exec_output(obs)
-        return (rc == 0), 0, ("OK" if rc == 0 else ((err or out or obs).strip()[-1000:]))
+        ok = smoke_passed(rc, out)
+        return ok, 0, ("OK" if ok else ((err or out or obs).strip()[-1000:] or f"exit_code={rc} without completion sentinel"))
 
     def _exec_verify(self, user_text: str, answer: str, sys_prompt: str) -> Tuple[str, Dict[str, Any], List[Dict[str, Any]], float]:
         """Execution-backed verification of the turn's final answer.
@@ -970,8 +1000,9 @@ class MLHarness:
             events.extend(r_tools)
             elapsed += r_dt
             ok2, out2 = run_pytest(target, root, timeout_s=180, python_exe=self.toolkit.python_exe)
-            final = (r_res.get("content") or "").strip() or answer
-            info.update({"status": "repaired" if ok2 else "fail", "ok_final": ok2, "repaired": ok2, "err_final": out2[-600:]})
+            final = ((r_res.get("content") or "").strip() or answer) if ok2 else answer
+            info.update({"status": "repaired" if ok2 else "fail", "ok_final": ok2, "repaired": ok2, "err_final": out2[-600:],
+                         "repair_edits": [e["args"] for e in r_tools if e["name"] == "edit_file"]})
             return final, info, events, elapsed
 
         # 2. Non-code answers -> prompt-audit fallback (history copy; caller collapses)
@@ -1241,7 +1272,7 @@ def print_help() -> None:
   /rag on|off              Toggle automatic 2026 ML/Audit KB injection
   /audit <dir>             Add a READ-ONLY directory to read_file/search_files roots
   /kb <path>               Index a file or folder into the live BM25 KB
-  /lora <scale>            Hot-adjust abliteration LoRA scale (0.0=base, 1.0=abliterated)
+  /lora <scale>            Hot-adjust the loaded LoRA adapter scale (0.0=base, 1.0=full adapter)
   /think on|off            Toggle printing <think> reasoning tokens
   /temp <float>            Set temperature (Inkling-2-Mini recommended: 1.0)
   /max <int>               Set max_tokens per step
@@ -1257,9 +1288,9 @@ def _on(arg: str, cur: bool) -> bool:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="ML/AI & Systems Auditing Harness for Inkling-2-Mini Abliterated")
+    p = argparse.ArgumentParser(description="Inkling-2-Mini — ML/AI & Systems Auditing Harness")
     p.add_argument("--url", default="http://127.0.0.1:8089", help="llama-server URL (local or tunneled Colab)")
-    p.add_argument("--model", default="inkling-2-mini-abliterated", help="model alias")
+    p.add_argument("--model", default="inkling-2-mini", help="model alias")
     p.add_argument("--mode", choices=list(MODE_PROMPTS), default="ml", help="specialist profile")
     p.add_argument("--preset", choices=list(PRESETS), default=None,
                    help="apply exact benchmark-arm decode/verify constants (explicit flags still override)")
@@ -1357,7 +1388,7 @@ def main() -> None:
         return
 
     lora_str = ", ".join(f"id={a['id']} scale={a.get('scale', 1.0)}" for a in harness.loras) or "none"
-    print(f"{BOLD}{CYAN}Inkling-2-Mini Abliterated — ML/AI & Systems Auditing Harness{RESET}")
+    print(f"{BOLD}{CYAN}Inkling-2-Mini — ML/AI & Systems Auditing Harness{RESET}")
     print(
         f"{DIM}URL: {harness.base_url} | ctx={harness.n_ctx} | LoRA: {lora_str}\n"
         f"mode={harness.mode} | effort={harness.effort} | tools={'on' if harness.use_tools else 'off'} | "
@@ -1526,7 +1557,7 @@ def main() -> None:
             print()
         except KeyboardInterrupt:
             print(f"\n{YELLOW}[interrupted]{RESET}\n")
-        except urllib.error.URLError as exc:
+        except (urllib.error.URLError, RuntimeError) as exc:
             print(f"\n{RED}Server error: {exc}{RESET}\n")
 
 

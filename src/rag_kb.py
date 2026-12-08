@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 TOKEN_RE = re.compile(r"[a-z0-9_.\-]+")
 STOPWORDS = {
@@ -44,9 +44,12 @@ class Chunk:
 
 def chunk_markdown(path: Path, max_chars: int = 1200) -> List[Chunk]:
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        # utf-8-sig: a leading BOM would otherwise hide the first `#` heading.
+        raw = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return []
+    max_chars = max(1, int(max_chars))
+    overlap = min(150, max_chars // 4)  # 150 at the default; always < max_chars so the window advances
 
     sections: List[Tuple[str, str]] = []
     cur_heading = path.name
@@ -88,7 +91,7 @@ def chunk_markdown(path: Path, max_chars: int = 1200) -> List[Chunk]:
                         chunks.append(
                             Chunk(source=rel, heading=f"{heading} (part {part})", text=piece, tokens=toks)
                         )
-                start += max_chars - 150
+                start += max_chars - overlap
                 part += 1
     return chunks
 
@@ -99,20 +102,50 @@ class BM25KnowledgeBase:
         self.chunks: List[Chunk] = []
         self.df: dict[str, int] = {}
         self.avgdl: float = 1.0
-        self._indexed_files: set[str] = set()
+        # resolved, case-normalized path -> (st_mtime_ns, st_size) at index time; chunks kept per file
+        self._indexed_files: Dict[str, Tuple[int, int]] = {}
+        self._file_chunks: Dict[str, List[Chunk]] = {}
         for p in paths:
             self.add_path(p)
         self.rebuild_index()
 
+    @staticmethod
+    def _sig(fp: Path) -> Optional[Tuple[int, int]]:
+        try:
+            st = fp.stat()
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size
+
     def _index_file(self, fp: Path) -> int:
-        """Chunk one file exactly once (dedup by resolved, case-normalized path)."""
-        key = os.path.normcase(str(fp.resolve()))
-        if key in self._indexed_files:
+        """Chunk one file once per (mtime_ns, size) version: unchanged re-adds are no-ops, a modified file
+        has its old chunks replaced (dedup by resolved, case-normalized path)."""
+        try:
+            key = os.path.normcase(str(fp.resolve()))
+        except (OSError, RuntimeError):
             return 0
-        self._indexed_files.add(key)
+        sig = self._sig(fp)
+        if sig is None:
+            return 0
+        if self._indexed_files.get(key) == sig:
+            return 0
+        old = self._file_chunks.pop(key, None)
+        if old:
+            drop = {id(c) for c in old}
+            self.chunks = [c for c in self.chunks if id(c) not in drop]
+        self._indexed_files[key] = sig
         cs = chunk_markdown(fp)
+        self._file_chunks[key] = cs
         self.chunks.extend(cs)
         return len(cs)
+
+    @staticmethod
+    def _under(p: Path, root: Path) -> bool:
+        try:
+            rp = p.resolve()
+        except (OSError, RuntimeError):
+            return False
+        return rp == root or root in rp.parents
 
     def add_path(self, path: Path) -> int:
         """Index a file or directory; re-adding (or overlapping) paths never double-indexes chunks."""
@@ -126,12 +159,20 @@ class BM25KnowledgeBase:
         elif path.is_dir():
             if path not in self.paths:
                 self.paths.append(path)
+            skip = {".git", ".venv", "__pycache__", "node_modules", "build"}
             for root, dirs, files in os.walk(path):
-                dirs[:] = [d for d in dirs if d not in {".git", ".venv", "__pycache__", "node_modules", "build"}]
+                # Never follow symlinks / junctions whose target escapes the added root.
+                dirs[:] = [d for d in dirs if d not in skip and self._under(Path(root) / d, path)]
                 for fn in sorted(files):
                     fp = Path(root) / fn
-                    if fp.suffix.lower() in exts and fp.stat().st_size <= 512_000:
-                        added += self._index_file(fp)
+                    if fp.suffix.lower() not in exts or not self._under(fp, path):
+                        continue
+                    try:
+                        if not fp.is_file() or fp.stat().st_size > 512_000:
+                            continue
+                    except OSError:
+                        continue
+                    added += self._index_file(fp)
         self.rebuild_index()
         return added
 
